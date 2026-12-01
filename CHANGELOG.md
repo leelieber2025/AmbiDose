@@ -4,6 +4,8 @@ All notable changes to this project are documented in this file.
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-01
+
 ### Fixed
 
 - `_integerize_corrected` rounds near-integer float counts with `np.rint` instead of truncating, preventing negative corrected counts on float matrices within `atol=1e-6`.
