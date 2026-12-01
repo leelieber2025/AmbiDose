@@ -242,8 +242,9 @@ def _validated_group_values(
     """
     values = adata.obs[key]
     missing = values.isna()
+    is_sentinel = values.map(lambda v: v in EMPTY_TYPES).fillna(False).to_numpy(dtype=bool)
     stripped_empty = values.astype("string").str.strip().eq("").fillna(False)
-    invalid = missing | stripped_empty
+    invalid = missing | is_sentinel | stripped_empty
     if not allow_missing and bool(invalid.any()):
         raise ValueError(
             f"obs[{key!r}] contains {int(invalid.sum())} missing or empty {kind} labels"
@@ -431,16 +432,29 @@ def _thread_worker_count(
 
 def _require_raw_integer_counts(adata: AnnData, *, layer: str | None, fname: str) -> None:
     """Reject non-finite, negative, or non-integer count matrices."""
-    x = _as_csr(adata.layers[layer] if layer is not None else adata.X)
-    if x.data.size == 0:
+    matrix = adata.layers[layer] if layer is not None else adata.X
+    if sparse.issparse(matrix):
+        if matrix.format in ("csr", "csc", "coo"):
+            data = matrix.data
+        else:
+            data = matrix.tocsr().data
+    else:
+        data = np.asarray(matrix).ravel()
+    if data.size == 0:
         return
-    if not np.isfinite(x.data).all():
+    if np.issubdtype(data.dtype, np.unsignedinteger):
+        return
+    if np.issubdtype(data.dtype, np.signedinteger):
+        if (data < 0).any():
+            raise ValueError(f"{fname}() requires raw integer UMI counts; found negative values")
+        return
+    if not np.isfinite(data).all():
         raise ValueError(f"{fname}() requires raw integer UMI counts; found non-finite values")
-    if (x.data < 0).any():
+    if (data < 0).any():
         raise ValueError(f"{fname}() requires raw integer UMI counts; found negative values")
     # rtol=0: default rtol=1e-5 scales with magnitude, so CPM/CP10K values
     # around 1e4-1e5 can look "integer" (e.g. 100000.4 ~ 100000.0).
-    if not np.allclose(x.data, np.rint(x.data), rtol=0, atol=1e-6):
+    if not np.allclose(data, np.rint(data), rtol=0, atol=1e-6):
         hint = ""
         if layer is None:
             raw_looking = [name for name in ("counts", "raw_counts", "raw") if name in adata.layers]
@@ -459,7 +473,8 @@ def _stable_count_order(adata: AnnData, totals: np.ndarray, idx=None) -> np.ndar
     if not names.is_unique:
         raise ValueError("obs_names must be unique for deterministic count ordering")
     selected = np.arange(adata.n_obs) if idx is None else np.asarray(idx, dtype=np.int64)
-    order = np.lexsort((names.to_numpy()[selected], -np.asarray(totals)[selected]))
+    totals_f = np.asarray(totals, dtype=np.float64)
+    order = np.lexsort((names.to_numpy()[selected], -totals_f[selected]))
     return selected[order]
 
 
@@ -548,7 +563,7 @@ def _nb2_phi_from_empty(x_empty: sparse.spmatrix, *, min_mean: float = 0.1) -> f
     n = int(x_empty.shape[0])
     if n < 3:
         return 0.0
-    x = x_empty.tocsr()
+    x = x_empty.astype(np.float64, copy=False).tocsr()
     mu = np.asarray(x.sum(axis=0)).ravel().astype(np.float64) / n
     ss = np.asarray(x.multiply(x).sum(axis=0)).ravel().astype(np.float64)
     var = np.maximum(ss / n - mu * mu, 0.0)
@@ -596,6 +611,8 @@ def _validate_chi_frame(adata: AnnData, sample_key: str) -> pd.DataFrame:
             f"extra={sorted(actual_samples - expected_samples)}"
         )
     genes = adata.var_names.astype(str)
+    if not genes.is_unique:
+        raise ValueError(f"adata.var_names must be unique when validating uns[{CHI_KEY!r}]")
     if set(frame.columns.astype(str)) != set(genes):
         raise ValueError(f"uns[{CHI_KEY!r}] gene labels must exactly match adata.var_names")
     aligned = frame.copy()

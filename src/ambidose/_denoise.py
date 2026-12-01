@@ -124,15 +124,22 @@ def _write_rho_trust(
         else np.zeros(n, dtype=bool)
     )
     tiny_type = np.zeros(n, dtype=bool)
-    type_col = _default_type_key(adata)
-    if type_col is not None:
+    type_col = type_key or _default_type_key(adata)
+    if type_col is not None and type_col in adata.obs.columns:
         types = _validated_type_values(adata, type_col).to_numpy()
-        for t in pd.unique(types[is_cell]):
-            if t in EMPTY_TYPES:
-                continue
-            mask = is_cell & (types == t)
-            if int(mask.sum()) < MIN_TYPE_CELLS:
-                tiny_type[mask] = True
+        if sample_key is not None and sample_key in adata.obs.columns:
+            sample_vals = _validated_sample_values(adata, sample_key).to_numpy()
+            sample_groups = [sample_vals == s for s in pd.unique(sample_vals[is_cell])]
+        else:
+            sample_groups = [np.ones(n, dtype=bool)]
+        for in_s in sample_groups:
+            in_s_cell = is_cell & in_s
+            for t in pd.unique(types[in_s_cell]):
+                if t in EMPTY_TYPES:
+                    continue
+                mask = in_s_cell & (types == t)
+                if int(mask.sum()) < MIN_TYPE_CELLS:
+                    tiny_type[mask] = True
     structure = one_type | tiny_type
     level_risk = np.zeros(n, dtype=bool)
     level_table: list[dict] = []
@@ -435,9 +442,9 @@ def _denoise_onto_filtered(adata: AnnData, raw: str | Path | AnnData, **kwargs) 
         raw_adata.obs[type_key] = pd.Series(
             [EMPTY_TYPE] * raw_adata.n_obs, index=raw_adata.obs_names, dtype=object
         )
-        for normalized, filtered_name in filtered_barcodes.items():
-            raw_name = raw_barcodes[normalized]
-            raw_adata.obs.loc[raw_name, type_key] = adata.obs.loc[filtered_name, type_key]
+        raw_names = [raw_barcodes[key] for key in filtered_barcodes]
+        filtered_names = list(filtered_barcodes.values())
+        raw_adata.obs.loc[raw_names, type_key] = adata.obs.loc[filtered_names, type_key].to_numpy()
 
     kwargs["cell_calling"] = "off"
     kwargs["cell_barcodes"] = whitelist
@@ -487,7 +494,9 @@ def _denoise_onto_filtered(adata: AnnData, raw: str | Path | AnnData, **kwargs) 
     out.uns["ambidose"] = copy.deepcopy(matched.uns.get("ambidose", {}))
     out.uns["ambidose"]["input_layer"] = None
     if CHI_KEY in cells.uns:
-        out.uns[CHI_KEY] = cells.uns[CHI_KEY].copy()
+        chi_frame = cells.uns[CHI_KEY].loc[:, cells_var_names].copy()
+        chi_frame.columns = out.var_names.astype(str)
+        out.uns[CHI_KEY] = chi_frame
     has_var_chi = CHI_KEY in out.var.columns
     has_uns_chi = CHI_KEY in out.uns
     if has_var_chi == has_uns_chi:
@@ -624,6 +633,7 @@ def denoise(
             relax_hk_when_soup_like=relax_hk_when_soup_like,
             cap_high_u_to_remaining=cap_high_u_to_remaining,
             high_u_remaining_multiplier=high_u_remaining_multiplier,
+            doublet_exclude_q=doublet_exclude_q,
             typing_fast=typing_fast,
             n_jobs=n_jobs,
             report=report,

@@ -232,12 +232,12 @@ def subtract(
         cols = x.indices
         if use_sample:
             sample_names = _validated_sample_values(adata, sample_key).to_numpy()
-            chi_by_sample = {
-                name: _chi_for_obs(adata, sample_key=sample_key, sample_name=name)
-                for name in pd.unique(sample_names)
-            }
-            for name, chi in chi_by_sample.items():
-                row_mask = sample_names[rows] == name
+            unique_samples = pd.unique(sample_names)
+            sample_codes = pd.Categorical(sample_names, categories=unique_samples).codes
+            row_codes = sample_codes[rows]
+            for code, name in enumerate(unique_samples):
+                chi = _chi_for_obs(adata, sample_key=sample_key, sample_name=name)
+                row_mask = row_codes == code
                 x.data[row_mask] -= d_v[rows[row_mask]] * chi[cols[row_mask]]
         else:
             chi = _chi_vector(adata)
@@ -286,11 +286,13 @@ def subtract(
             if doublet_exclude_q is not None and "ambidose_doublet_score" in adata.obs.columns:
                 doublet_scores = adata.obs["ambidose_doublet_score"].to_numpy(dtype=np.float64)
             mean_types = types_s_all.copy()
+            mean_indices_s = dict(type_indices_s)
             if doublet_scores is not None and doublet_exclude_q is not None:
                 for t, idx_t in type_indices_s.items():
                     if t in EMPTY_TYPES or idx_t.size == 0:
                         continue
                     kept = indices_excluding_high_doublet(idx_t, doublet_scores, doublet_exclude_q)
+                    mean_indices_s[t] = kept
                     if kept.size == idx_t.size:
                         continue
                     dropped = np.setdiff1d(idx_t, kept, assume_unique=False)
@@ -298,20 +300,20 @@ def subtract(
             type_means_s = _type_means(x, mean_types)
             type_means = {
                 t: type_means_s[t]
-                for t, idx_t in type_indices_s.items()
+                for t, idx_t in mean_indices_s.items()
                 if t in type_means_s and idx_t.size >= MIN_TYPE_CELLS
             }
             if max_type_mean is None:
-                sizes = [int(v.size) for v in type_indices_s.values() if v.size >= MIN_TYPE_CELLS]
+                sizes = [int(v.size) for v in mean_indices_s.values() if v.size >= MIN_TYPE_CELLS]
                 type_mean_floor = 1.0 / float(np.median(sizes)) if sizes else 0.0
             else:
                 type_mean_floor = float(max_type_mean)
             dominant_masks, dominant_masks_sw, n_meta_s = _dominant_owner_masks(
                 x,
                 n,
-                types_s_all,
+                mean_types,
                 type_means,
-                type_indices=type_indices_s,
+                type_indices=mean_indices_s,
                 cell_keys=obs_keys,
                 max_type_mean=type_mean_floor,
                 also_single_winner=True,
@@ -320,15 +322,15 @@ def subtract(
                 dominant_masks, dominant_masks_sw, chi
             )
             n_bar_s = {
-                t: float(n[type_indices_s[t]].mean())
+                t: float(n[mean_indices_s[t]].mean())
                 for t in type_means
-                if type_indices_s.get(t) is not None and type_indices_s[t].size
+                if mean_indices_s.get(t) is not None and mean_indices_s[t].size
             }
             dominant_masks = _strip_ambient_level_owners(dominant_masks, type_means, n_bar_s, chi)
             sample_n_meta = int(n_meta_s)
             ceiling_gate_s: dict[str, np.ndarray] | None = None
             if CEILING_CROSS_TYPE_GATE:
-                ceiling_gate_s = _ceiling_cross_type_gate(n, chi, type_means_s, type_indices_s)
+                ceiling_gate_s = _ceiling_cross_type_gate(n, chi, type_means_s, mean_indices_s)
             native_everywhere = _native_everywhere_mask(
                 x,
                 n,
@@ -343,7 +345,7 @@ def subtract(
             if cross_type_anchor:
                 u_masks_s: dict[str, np.ndarray] = {}
                 for t, mean_t in type_means_s.items():
-                    idx_t = type_indices_s[t]
+                    idx_t = mean_indices_s[t]
                     expected_t = float(n[idx_t].mean()) * chi
                     u_masks_s[t] = _unexpressed_mask(
                         mean_t, expected_t, idx_t.size, max_type_mean=max_type_mean
@@ -352,10 +354,10 @@ def subtract(
                     x,
                     n,
                     chi,
-                    types_s_all,
+                    mean_types,
                     type_means_s,
                     u_masks_s,
-                    type_indices=type_indices_s,
+                    type_indices=mean_indices_s,
                     max_type_mean=type_mean_floor,
                     min_chi=min_chi,
                     n_jobs=n_jobs,
@@ -414,8 +416,7 @@ def subtract(
                             x, n, chi, idx, **mask_kw, collision_exception=False
                         )
                     anchor_u = is_u.copy()
-                    mean_t = np.asarray(x[idx].mean(axis=0)).ravel()
-                    n_bar_t = float(n[idx].mean()) if idx.size else 0.0
+                    mean_t = y_cl / float(idx.size)
                     is_u = is_u & _soup_u_mask(
                         mean_t,
                         chi,
@@ -500,9 +501,12 @@ def subtract(
                 # Layer 2 (soup just above the empty-cloud knee, ≤3× ceiling):
                 # SoupX-like χ take. Layer 3 (more soup): full native-χ protection.
                 # Skip still uses mean empty; the knee is only this gate.
+                is_tiny = (t not in EMPTY_TYPES) and (idx.size < MIN_TYPE_CELLS)
                 protect_scale = (
                     0.0
-                    if (not fits_empty) and _soup_just_above_empty(rho_t, n_bar_t, knee_e)
+                    if (not fits_empty)
+                    and (not is_tiny)
+                    and _soup_just_above_empty(rho_t, n_bar_t, knee_e)
                     else 1.0
                 )
                 if protect_scale == 0.0 and not fits_empty:
@@ -702,7 +706,13 @@ def subtract(
         # low-χ U and at the configured soft allowance for high-χ U.
         # Do not scale the whole row back to d_c: that put soup UMIs back
         # after they were cleared. Rank-1 take is already bounded by d_c.
-        x = _integerize_corrected(raw_x, x, gene_keys=gene_keys, dose=d_v)
+        if not cap_high_u_to_remaining:
+            int_dose = None
+        elif float(high_u_remaining_multiplier) > 1.0:
+            int_dose = d_v * float(high_u_remaining_multiplier)
+        else:
+            int_dose = d_v
+        x = _integerize_corrected(raw_x, x, gene_keys=gene_keys, dose=int_dose)
         from .io import cast_int32_counts
 
         x.data = cast_int32_counts(x.data)

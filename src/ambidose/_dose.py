@@ -8,6 +8,7 @@ import warnings
 import numpy as np
 import pandas as pd
 from anndata import AnnData
+from scipy import sparse
 
 from ._shared import (
     DOSE_KEY,
@@ -26,6 +27,7 @@ from ._shared import (
     _resolve_cell_mask,
     _sample_names,
     _sample_storage_id,
+    _validate_chi_frame,
     _validated_type_values,
     get_logger,
     indices_excluding_high_doublet,
@@ -88,14 +90,19 @@ def _mle_rho_on_genes(x, n, chi, cell_idx, gidx) -> tuple[np.ndarray, np.ndarray
     n_valid = np.zeros(n_cells, dtype=np.int64)
     if gidx.size == 0 or n_cells == 0:
         return rho, n_valid
-    sub = x[cell_idx][:, gidx].toarray().astype(np.float64)
-    mass = n[cell_idx, None] * chi[gidx][None, :]
-    mass = np.where(mass > 0, mass, 0.0)
-    denom = mass.sum(axis=1)
+    sub = x[cell_idx][:, gidx]
+    chi_mass = float(np.maximum(chi[gidx], 0.0).sum())
+    denom = np.maximum(np.asarray(n[cell_idx], dtype=np.float64), 0.0) * chi_mass
     # Shrinkage depends on genes observed in this cell, not the size of gidx.
-    n_valid = np.sum(sub > 0, axis=1)
+    if sparse.issparse(sub):
+        n_valid = np.asarray((sub > 0).sum(axis=1)).ravel().astype(np.int64)
+        num = np.asarray(sub.sum(axis=1)).ravel().astype(np.float64)
+    else:
+        arr = np.asarray(sub, dtype=np.float64)
+        n_valid = np.sum(arr > 0, axis=1).astype(np.int64)
+        num = arr.sum(axis=1)
     ok = denom > 0
-    rho[ok] = np.clip(sub.sum(axis=1)[ok] / denom[ok], 0.0, 1.0)
+    rho[ok] = np.clip(num[ok] / denom[ok], 0.0, 1.0)
     return rho, n_valid
 
 
@@ -368,18 +375,48 @@ def _calibrate_ratio_quantile(x, n, chi, empty_idx: np.ndarray, gidx: np.ndarray
     if empty_idx.size < MIN_VALID or gidx.size == 0:
         return DOSE_RATIO_QUANTILE
 
+    sub = x[empty_idx][:, gidx]
+    if sparse.issparse(sub):
+        sub = sub.tocsr()
+    else:
+        sub = sparse.csr_matrix(sub)
+    chi_g = np.asarray(chi[gidx], dtype=np.float64)
+    n_empty = np.asarray(n[empty_idx], dtype=np.float64)
+    sorted_rows: list[np.ndarray] = []
+    for i in range(empty_idx.size):
+        ni = float(n_empty[i])
+        if ni <= 0.0:
+            continue
+        start, stop = int(sub.indptr[i]), int(sub.indptr[i + 1])
+        if start == stop:
+            continue
+        vals = sub.data[start:stop].astype(np.float64, copy=False)
+        cols = sub.indices[start:stop]
+        denom = ni * chi_g[cols]
+        ok = (vals > 0.0) & (denom > 0.0)
+        if ok.any():
+            sorted_rows.append(np.sort(vals[ok] / denom[ok]))
+    if not sorted_rows:
+        return DOSE_RATIO_QUANTILE
+
     def med_rho(q: float) -> float:
-        rho, nv = _quantile_rho_on_genes(x, n, chi, empty_idx, gidx, quantile=q)
-        ok = np.isfinite(rho) & (nv >= 1)
-        if not ok.any():
-            return np.nan
-        return float(np.median(rho[ok]))
+        qs = np.empty(len(sorted_rows), dtype=np.float64)
+        for i, row_vals in enumerate(sorted_rows):
+            m = row_vals.size
+            if m == 1:
+                qs[i] = row_vals[0]
+            else:
+                pos = q * (m - 1)
+                lo_i = int(pos)
+                hi_i = min(lo_i + 1, m - 1)
+                frac = pos - lo_i
+                qs[i] = row_vals[lo_i] + frac * (row_vals[hi_i] - row_vals[lo_i])
+        return float(np.median(qs))
 
     lo, hi = 0.0, 1.0
     for _ in range(24):
         mid = 0.5 * (lo + hi)
-        m = med_rho(mid)
-        if not np.isfinite(m) or m < 1.0:
+        if med_rho(mid) < 1.0:
             lo = mid
         else:
             hi = mid
@@ -488,21 +525,27 @@ def _type_gene_stats(
     doublet_scores: np.ndarray | None = None,
     doublet_exclude_q: float | None = None,
 ) -> dict:
-    """One mean profile per type inside ``mask``. Scanned once per sample."""
+    """One mean profile per type inside ``mask``. Scanned once per sample.
+
+    Returns ``{type: (idx_all, idx_clean, mean_clean, n_bar_clean)}`` so
+    high-doublet cells can be excluded from type-level means without skipping
+    their own per-cell dose estimation.
+    """
     stats = {}
     for t in pd.unique(types[mask]):
         if t in EMPTY_TYPES:
             continue
-        idx = np.flatnonzero(mask & (types == t))
-        if idx.size == 0:
+        idx_all = np.flatnonzero(mask & (types == t))
+        if idx_all.size == 0:
             continue
-        idx = indices_excluding_high_doublet(idx, doublet_scores, doublet_exclude_q)
-        if idx.size == 0:
+        idx_clean = indices_excluding_high_doublet(idx_all, doublet_scores, doublet_exclude_q)
+        if idx_clean.size == 0:
             continue
         stats[t] = (
-            idx,
-            np.asarray(x[idx].mean(axis=0)).ravel(),
-            float(n[idx].mean()),
+            idx_all,
+            idx_clean,
+            np.asarray(x[idx_clean].mean(axis=0)).ravel(),
+            float(n[idx_clean].mean()),
         )
     return stats
 
@@ -516,9 +559,9 @@ def _native_everywhere_from_stats(
 ) -> np.ndarray:
     above = []
     collide = []
-    for _t, (_idx, mean, n_bar) in stats.items():
+    for _t, (_idx_all, idx_clean, mean, n_bar) in stats.items():
         expected = n_bar * chi
-        unexp = _unexpressed_mask(mean, expected, _idx.size, max_type_mean=max_type_mean)
+        unexp = _unexpressed_mask(mean, expected, idx_clean.size, max_type_mean=max_type_mean)
         above.append(~unexp)
         r_t = np.divide(mean, expected, out=np.zeros_like(mean), where=expected > 0)
         collide.append((n_bar > 0) & (mean > U_MAX_LIBRARY_FRAC * n_bar) & (r_t > 0.85))
@@ -561,6 +604,8 @@ def _atomic_obs_uns(func):
 
     @wraps(func)
     def wrapped(adata, *args, **kwargs):
+        if getattr(adata, "is_view", False):
+            return func(adata, *args, **kwargs)
         obs_before = adata.obs.copy(deep=True)
         uns_before = copy.deepcopy(adata.uns)
         try:
@@ -628,11 +673,12 @@ def estimate_dose(
         _validated_type_values(adata, type_key)
     is_cell = _resolve_cell_mask(adata, droplet_key, cell_label)
     samples = _sample_names(adata, sample_key)
+    chi_global: np.ndarray | None = None
+    chi_frame: pd.DataFrame | None = None
     if samples is None:
-        _chi_vector(adata)
+        chi_global = _chi_vector(adata)
     else:
-        for sample in pd.unique(samples):
-            _chi_for_obs(adata, sample_key=sample_key, sample_name=sample)
+        chi_frame = _validate_chi_frame(adata, sample_key)
     stale_prefixes = ("ambidose_mixture_", "ambidose_dose_mixture")
     stale_exact = {
         "ambidose_rho_mixture",
@@ -699,11 +745,7 @@ def estimate_dose(
         doublet_scores = adata.obs["ambidose_doublet_score"].to_numpy(dtype=np.float64)
 
     for s in groups:
-        chi = _chi_for_obs(
-            adata,
-            sample_key=sample_key if s is not None else None,
-            sample_name=s,
-        )
+        chi = chi_global if s is None else chi_frame.loc[s].to_numpy(dtype=np.float64)
         in_s = is_cell & (sample_of == s)
         sample_types = [t for t in pd.unique(types[in_s]) if t not in EMPTY_TYPES]
         # One type: U is "genes this library doesn't express," which is soup
@@ -746,11 +788,11 @@ def estimate_dose(
             cached = type_stats.get(t)
             if cached is None:
                 continue
-            idx, mean, n_bar = cached
+            idx, idx_clean, mean, n_bar = cached
             u_t = _soup_u_mask(
                 mean,
                 chi,
-                idx.size,
+                idx_clean.size,
                 n_bar,
                 max_type_mean=max_type_mean,
                 min_chi=min_chi,
@@ -1033,17 +1075,23 @@ def diagnose_dose_disagreement(
         "fold_cut_log2": float(fold_cut),
         "rho_gap_cut": float(gap_cut),
     }
-    diag_columns = {
+    diag_median_columns = {
         "median_fixed_n_genes_disagreement": "ambidose_n_dose_genes",
         "median_fixed_shrink_w_disagreement": "ambidose_shrink_w",
-        "mixture_converged_fraction_disagreement": "ambidose_mixture_converged",
         "median_mixture_profile_tv_disagreement": "ambidose_mixture_profile_tv",
         "median_mixture_empty_tv_disagreement": "ambidose_mixture_empty_tv",
     }
-    for output_key, obs_key in diag_columns.items():
+    for output_key, obs_key in diag_median_columns.items():
         if not standalone and obs_key in adata.obs:
             values = adata.obs[obs_key].to_numpy(dtype=np.float64)
-            summary[output_key] = float(np.median(values[large])) if large.any() else 0.0
+            sel = values[large]
+            sel = sel[np.isfinite(sel)]
+            summary[output_key] = float(np.median(sel)) if sel.size else 0.0
+    if not standalone and "ambidose_mixture_converged" in adata.obs:
+        conv = adata.obs["ambidose_mixture_converged"].to_numpy(dtype=bool, na_value=False)
+        summary["mixture_converged_fraction_disagreement"] = (
+            float(conv[large].mean()) if large.any() else 0.0
+        )
     if not standalone and "ambidose_dose_fallback" in adata.obs:
         fallback = adata.obs["ambidose_dose_fallback"].to_numpy(dtype=bool)
         summary["fixed_fallback_fraction_disagreement"] = (
@@ -1160,7 +1208,7 @@ def estimate_dose_adaptive(
         q = hat * n_bar / lam_e if n_bar > 0 else float("nan")
         # A valid library can contain only empty droplets after cell calling
         # (or after refinement). There is no cell-level q to record.
-        scale = q_abs_scale(q, hat_rho=hat) if mask.any() else 1.0
+        scale = q_abs_scale(q, hat_rho=hat) if (mask.any() and n_bar > 0) else 1.0
         executed_rho[mask] = np.clip(selected_rho[mask] * scale, 0.0, 1.0)
         selected_samples[sample_id] = {
             "sample": "" if sample is None else str(sample),

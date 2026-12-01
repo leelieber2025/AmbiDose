@@ -147,19 +147,21 @@ def classify_droplets(
         raise ValueError("pass empty_umi_max, expected_cells, or cell_barcodes")
     _require_raw_integer_counts(adata, layer=layer, fname="classify_droplets")
     x = adata.layers[layer] if layer is not None else adata.X
-    totals = np.asarray(_as_csr(x).sum(axis=1)).ravel()
+    totals = np.asarray(_as_csr(x).sum(axis=1)).ravel().astype(np.float64)
     label = np.array(["other"] * adata.n_obs, dtype=object)
     if isinstance(cell_barcodes, (str, Path)):
         from .io import read_10x_barcodes
 
         cell_barcodes = read_10x_barcodes(cell_barcodes)
+    is_other: np.ndarray | None = None
     if cell_barcodes is not None:
         from .io import normalize_barcode
 
         _normalized_barcode_map(adata.obs_names, where="adata.obs_names")
         normalized_whitelist = _normalized_barcode_map(cell_barcodes, where="cell_barcodes")
         wanted = set(normalized_whitelist)
-        is_cell = np.array([normalize_barcode(n) in wanted for n in adata.obs_names.astype(str)])
+        obs_norm = [normalize_barcode(n) for n in adata.obs_names.astype(str)]
+        is_cell = np.array([n in wanted for n in obs_norm], dtype=bool)
         n_matched = int(is_cell.sum())
         n_wanted = len(wanted)
         if n_matched != n_wanted:
@@ -174,7 +176,20 @@ def classify_droplets(
         cap = 100 if empty_umi_max is None else empty_umi_max
         empty = (~is_cell) & (totals > empty_umi_min) & (totals <= cap)
         if other_barcodes is not None:
-            is_other = _cell_barcode_mask(adata, other_barcodes)
+            if isinstance(other_barcodes, (str, Path)):
+                from .io import read_10x_barcodes
+
+                other_barcodes = read_10x_barcodes(other_barcodes)
+            other_wanted = set(_normalized_barcode_map(other_barcodes, where="other_barcodes"))
+            is_other = np.array([n in other_wanted for n in obs_norm], dtype=bool)
+            if int(is_other.sum()) != len(other_wanted):
+                raise ValueError(
+                    _need(
+                        f"{int(is_other.sum())}/{len(other_wanted)} filtered barcodes were found in this matrix.",
+                        "Input must be the Cell Ranger raw matrix. The filtered barcode "
+                        "list has to be from the same library.",
+                    )
+                )
             if bool(np.any(is_cell & is_other)):
                 raise ValueError("cell_barcodes and other_barcodes must be disjoint")
             empty &= ~is_other
@@ -217,7 +232,8 @@ def classify_droplets(
     # barcode called as a cell by the active mode, but force every other
     # rejected barcode out of the empty-droplet pool in all calling modes.
     if other_barcodes is not None:
-        is_other = _cell_barcode_mask(adata, other_barcodes)
+        if is_other is None:
+            is_other = _cell_barcode_mask(adata, other_barcodes)
         label[is_other & (label != "cell")] = "other"
 
     adata.obs["n_umi"] = totals
@@ -384,6 +400,8 @@ def _barcode_knee_umi(totals: np.ndarray, *, lower: float) -> float:
 def _ordmag_count(totals: np.ndarray, n_expect: int) -> tuple[int, float]:
     """Cell Ranger OrdMag: n barcodes with UMI ≥ p99(top n_expect)/10."""
     y = np.sort(totals)[::-1]
+    if y.size == 0:
+        return 0, 0.0
     n_expect = int(max(1, min(n_expect, y.size)))
     m = float(np.percentile(y[:n_expect], 99)) if n_expect else 0.0
     thr = m / 10.0
@@ -585,7 +603,7 @@ def _mc_bin_pvals(
     niters: int,
     n_b: int,
     n_genes: int,
-    cdf: np.ndarray,
+    p_amb: np.ndarray,
     logp: np.ndarray,
     obs_unit: np.ndarray,
     seed: np.random.SeedSequence,
@@ -599,7 +617,8 @@ def _mc_bin_pvals(
     from scipy.special import gammaln
 
     rng = np.random.default_rng(seed)
-    p = np.diff(np.concatenate([[0.0], cdf]))
+    p = np.asarray(p_amb, dtype=np.float64)
+    p = p / p.sum()
     max_chunk_bytes = 128 * 1024**2
     chunk_size = max(1, min(niters, max_chunk_bytes // max(n_genes * 8, 1)))
     extreme = np.zeros(obs_unit.size, dtype=np.int64)
@@ -608,7 +627,8 @@ def _mc_bin_pvals(
         size = min(chunk_size, niters - completed)
         bc = rng.multinomial(n_b, p, size=size).astype(np.float64, copy=False)
         sim_logp = gammaln(n_b + 1.0) + (bc * logp).sum(axis=1) - gammaln(bc + 1.0).sum(axis=1)
-        extreme += np.sum((sim_logp / n_b)[None, :] <= obs_unit[:, None], axis=1)
+        sim_sorted = np.sort(sim_logp / n_b)
+        extreme += np.searchsorted(sim_sorted, obs_unit, side="right")
         completed += size
     return (1.0 + extreme) / (1.0 + niters)
 
@@ -650,8 +670,8 @@ def _multinomial_mc_pvals(
     )
     bin_id = np.digitize(n_vals, edges, right=True)
     pvals = np.ones(n_test, dtype=np.float64)
-    cdf = np.cumsum(p_amb)
-    cdf /= cdf[-1]
+    p_amb_norm = np.asarray(p_amb, dtype=np.float64)
+    p_amb_norm = p_amb_norm / p_amb_norm.sum()
     n_genes = int(logp.size)
     obs_unit_full = obs / np.maximum(n_vals, 1)
 
@@ -677,7 +697,7 @@ def _multinomial_mc_pvals(
     )
     if n_workers <= 1:
         for in_b, n_b, obs_unit, seed in jobs:
-            pvals[in_b] = _mc_bin_pvals(niters, n_b, n_genes, cdf, logp, obs_unit, seed)
+            pvals[in_b] = _mc_bin_pvals(niters, n_b, n_genes, p_amb_norm, logp, obs_unit, seed)
         return pvals
 
     # spawn, not the platform-default fork: OpenBLAS's own thread pool is
@@ -687,7 +707,7 @@ def _multinomial_mc_pvals(
     ctx = multiprocessing.get_context("spawn")
     with ProcessPoolExecutor(max_workers=n_workers, mp_context=ctx) as ex:
         futures = {
-            ex.submit(_mc_bin_pvals, niters, n_b, n_genes, cdf, logp, obs_unit, seed): in_b
+            ex.submit(_mc_bin_pvals, niters, n_b, n_genes, p_amb_norm, logp, obs_unit, seed): in_b
             for in_b, n_b, obs_unit, seed in jobs
         }
         for fut in as_completed(futures):
@@ -805,7 +825,10 @@ def _cell_barcode_mask(adata: AnnData, cell_barcodes) -> np.ndarray:
     _normalized_barcode_map(adata.obs_names, where="adata.obs_names")
     normalized_whitelist = _normalized_barcode_map(cell_barcodes, where="cell_barcodes")
     wanted = set(normalized_whitelist)
-    is_cell = np.array([normalize_barcode(n) in wanted for n in adata.obs_names.astype(str)])
+    is_cell = np.array(
+        [normalize_barcode(n) in wanted for n in adata.obs_names.astype(str)],
+        dtype=bool,
+    )
     n_matched = int(is_cell.sum())
     if n_matched != len(wanted):
         raise ValueError(
@@ -868,6 +891,7 @@ def call_cells(
     borderline (near-``lower``) barcodes; 10000 was validated to bring both
     down substantially on real 16-43k-cell whitelists.
     """
+    _reject_view(adata, "call_cells")
     if not (0 < fdr <= 1):
         raise ValueError("fdr must satisfy 0 < fdr <= 1")
     if niters < 1:
@@ -1006,25 +1030,39 @@ def mark_doublets(
     is_cell = adata.obs[droplet_key].astype(str).to_numpy() == cell_label
     scores = np.full(adata.n_obs, np.nan, dtype=np.float64)
     predicted = pd.array([pd.NA] * adata.n_obs, dtype="boolean")
-    n_cell = int(is_cell.sum())
+    n_evaluated = 0
     status = "skipped_too_few_cells"
-    if n_cell >= 30:
-        source = adata.layers[layer] if layer is not None else adata.X
-        sub = adata[is_cell].copy()
-        sub.X = source[is_cell].copy()
-        n_pcs = max(2, min(30, n_cell - 2, max(sub.n_vars // 4, 2)))
+    source = adata.layers[layer] if layer is not None else adata.X
+    if sample_key is not None:
+        sample_vals = _validated_sample_values(adata, sample_key).to_numpy()
+        sample_masks = [is_cell & (sample_vals == s) for s in pd.unique(sample_vals[is_cell])]
+    else:
+        sample_masks = [is_cell]
+    any_ok = False
+    any_err = False
+    for mask in sample_masks:
+        n_m = int(mask.sum())
+        if n_m < 30:
+            continue
+        sub = AnnData(X=source[mask].copy())
+        n_pcs = max(2, min(30, n_m - 2, max(sub.n_vars // 4, 2)))
         kw = {"random_state": random_state, "n_prin_comps": n_pcs}
         if threshold is not None:
             kw["threshold"] = threshold
         try:
             sc.pp.scrublet(sub, **kw)
         except (ValueError, RuntimeError) as exc:
-            status = "scrublet_error"
-            get_logger().info("scrublet skipped (%s cells, %s genes): %s", n_cell, sub.n_vars, exc)
+            any_err = True
+            get_logger().info("scrublet skipped (%s cells, %s genes): %s", n_m, sub.n_vars, exc)
         else:
-            status = "ok"
-            scores[is_cell] = np.asarray(sub.obs["doublet_score"], dtype=np.float64)
-            predicted[is_cell] = np.asarray(sub.obs["predicted_doublet"], dtype=bool)
+            any_ok = True
+            n_evaluated += n_m
+            scores[mask] = np.asarray(sub.obs["doublet_score"], dtype=np.float64)
+            predicted[mask] = pd.array(sub.obs["predicted_doublet"], dtype="boolean")
+    if any_ok:
+        status = "ok"
+    elif any_err:
+        status = "scrublet_error"
     adata.obs["ambidose_doublet_score"] = scores
     adata.obs["ambidose_doublet"] = predicted
     run = dict(adata.uns.get("ambidose", {}))
@@ -1032,7 +1070,7 @@ def mark_doublets(
         "layer": layer,
         "threshold": threshold,
         "random_state": int(random_state),
-        "n_evaluated": n_cell if status == "ok" else 0,
+        "n_evaluated": n_evaluated,
         "status": status,
     }
     adata.uns["ambidose"] = run

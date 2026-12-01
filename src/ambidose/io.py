@@ -9,7 +9,6 @@ from pathlib import Path
 import h5py
 import numpy as np
 import pandas as pd
-import scanpy as sc
 from anndata import AnnData, concat
 
 # Cell Ranger raw/filtered directory or .h5 basename pairs, newest layout
@@ -40,11 +39,15 @@ def read_10x_h5(
     Barnyard / multi-genome v2 files (e.g. hgmm12k) are concatenated on genes
     and tagged with ``var['genome']``.
     """
+    import scanpy as sc
+
     path = Path(path)
     genomes = list_10x_genomes(path)
     if genome is not None or len(genomes) <= 1:
         adata = sc.read_10x_h5(str(path), genome=genome, gex_only=gex_only)
-        if len(genomes) == 1:
+        if genome is not None:
+            adata.var["genome"] = genome
+        elif len(genomes) == 1:
             adata.var["genome"] = genomes[0]
         adata.var_names_make_unique()
         return adata
@@ -55,7 +58,7 @@ def read_10x_h5(
         ad.var_names_make_unique()
         ad.var["genome"] = g
         ads.append(ad)
-    adata = concat(ads, axis=1, merge="same")
+    adata = concat(ads, axis=1, join="outer", merge="same", fill_value=0)
     adata.var_names_make_unique()
     return adata
 
@@ -138,15 +141,32 @@ def find_filtered_barcodes(raw_path: str | Path) -> Path | None:
     raw_path = Path(raw_path)
     if raw_path.is_file():
         # xxx/raw_feature_bc_matrix.h5 -> xxx/filtered_feature_bc_matrix.h5
+        # or sibling filtered_feature_bc_matrix/barcodes.tsv[.gz]
         for raw_name, filt_name in _RAW_FILTERED_PAIRS:
             if raw_name in raw_path.stem:
                 cand = raw_path.with_name(raw_path.name.replace(raw_name, filt_name))
                 if cand.exists():
                     return cand
+                filt_dir = raw_path.parent / filt_name
+                hit = _first_existing(filt_dir / "barcodes.tsv")
+                if hit:
+                    return hit
         return None
 
     if not raw_path.is_dir():
         return None
+
+    # Cell Ranger outs/ directory containing raw_* child
+    for raw_name, filt_name in _RAW_FILTERED_PAIRS:
+        if (raw_path / f"{raw_name}.h5").exists() or (
+            (raw_path / raw_name).is_dir() and _has_mtx(raw_path / raw_name)
+        ):
+            hit = _first_existing(raw_path / filt_name / "barcodes.tsv")
+            if hit:
+                return hit
+            h5 = _first_existing(raw_path / f"{filt_name}.h5")
+            if h5:
+                return h5
 
     # same-level swap: <parent>/raw_feature_bc_matrix/ -> <parent>/filtered_feature_bc_matrix/
     for raw_name, filt_name in _RAW_FILTERED_PAIRS:
@@ -218,34 +238,46 @@ def sniff_input(path: str | Path) -> ResolvedInput:
     if _has_mtx(path):
         return ResolvedInput(kind="mtx", raw=path, filtered_barcodes=find_filtered_barcodes(path))
 
-    for raw_name, _filt_name in _RAW_FILTERED_PAIRS:
-        raw_h5 = path / f"{raw_name}.h5"
-        if raw_h5.exists():
-            return ResolvedInput(
-                kind="h5", raw=raw_h5, filtered_barcodes=find_filtered_barcodes(raw_h5)
-            )
-        raw_dir = path / raw_name
-        if raw_dir.is_dir() and _has_mtx(raw_dir):
-            return ResolvedInput(
-                kind="mtx", raw=raw_dir, filtered_barcodes=find_filtered_barcodes(raw_dir)
-            )
+    def _sniff_sample_dir(base: Path) -> ResolvedInput | None:
+        for raw_name, _filt_name in _RAW_FILTERED_PAIRS:
+            raw_h5 = base / f"{raw_name}.h5"
+            if raw_h5.exists():
+                return ResolvedInput(
+                    kind="h5", raw=raw_h5, filtered_barcodes=find_filtered_barcodes(raw_h5)
+                )
+            raw_dir = base / raw_name
+            if raw_dir.is_dir() and _has_mtx(raw_dir):
+                return ResolvedInput(
+                    kind="mtx", raw=raw_dir, filtered_barcodes=find_filtered_barcodes(raw_dir)
+                )
 
-    # v2 barnyard-style: raw_gene_bc_matrices/<genome>/ for one or more genomes.
-    v2_container = path / "raw_gene_bc_matrices"
-    if v2_container.is_dir():
-        genome_dirs = [d for d in sorted(v2_container.iterdir()) if d.is_dir() and _has_mtx(d)]
-        if len(genome_dirs) == 1:
-            return ResolvedInput(
-                kind="mtx",
-                raw=genome_dirs[0],
-                filtered_barcodes=find_filtered_barcodes(genome_dirs[0]),
-            )
-        if len(genome_dirs) > 1:
-            names = ", ".join(d.name for d in genome_dirs)
-            raise ValueError(
-                f"{v2_container} has multiple genomes ({names}); point --input "
-                f"at one directly, e.g. {genome_dirs[0]}"
-            )
+        # v2 barnyard-style: raw_gene_bc_matrices/<genome>/ for one or more genomes.
+        v2_container = base / "raw_gene_bc_matrices"
+        if v2_container.is_dir():
+            genome_dirs = [d for d in sorted(v2_container.iterdir()) if d.is_dir() and _has_mtx(d)]
+            if len(genome_dirs) == 1:
+                return ResolvedInput(
+                    kind="mtx",
+                    raw=genome_dirs[0],
+                    filtered_barcodes=find_filtered_barcodes(genome_dirs[0]),
+                )
+            if len(genome_dirs) > 1:
+                names = ", ".join(d.name for d in genome_dirs)
+                raise ValueError(
+                    f"{v2_container} has multiple genomes ({names}); point --input "
+                    f"at one directly, e.g. {genome_dirs[0]}"
+                )
+        return None
+
+    direct = _sniff_sample_dir(path)
+    if direct is not None:
+        return direct
+
+    outs_dir = path / "outs"
+    if outs_dir.is_dir():
+        under_outs = _sniff_sample_dir(outs_dir)
+        if under_outs is not None:
+            return under_outs
 
     samples = find_10x_mtx_samples(path)
     if samples:
@@ -283,12 +315,24 @@ def find_10x_mtx_samples(root: str | Path) -> dict[str, Path]:
     for pattern, depth in patterns:
         for mtx in sorted(root.glob(pattern)):
             name = mtx.parents[depth].name
+            if depth == 1 and name == "outs":
+                continue
+            if name in found and found[name] != mtx.parent:
+                if "raw_gene_bc_matrices" in pattern and found[name].parent == mtx.parent.parent:
+                    raise ValueError(
+                        f"{mtx.parent.parent} has multiple genomes "
+                        f"({found[name].name}, {mtx.parent.name}); "
+                        "point at one genome directly or use --manifest"
+                    )
+                continue
             found.setdefault(name, mtx.parent)
     return found
 
 
 def read_10x_mtx(path: str | Path, *, var_names: str = "gene_symbols") -> AnnData:
     """Read a Cell Ranger ``matrix.mtx`` directory (``genes.tsv`` or ``features.tsv``)."""
+    import scanpy as sc
+
     path = Path(path)
     adata = sc.read_10x_mtx(str(path), var_names=var_names, make_unique=True)
     adata.var_names_make_unique()
@@ -366,27 +410,28 @@ def write_10x_mtx(
 def cast_int32_counts(data: np.ndarray) -> np.ndarray:
     """Validate count values and cast them to int32."""
     values = np.asarray(data)
-    if values.size:
-        if not np.isfinite(values).all():
-            raise ValueError("counts must be finite; found NaN or infinity")
-        if np.any(values < 0):
-            raise ValueError("counts must be nonnegative")
-        rounded = np.rint(values)
-        if not np.allclose(values, rounded, rtol=0.0, atol=1e-6):
-            raise ValueError(
-                "counts must be integer-valued; normalized or log-transformed "
-                "matrices cannot be exported as 10x counts"
-            )
-        info = np.iinfo(np.int32)
-        mx = float(np.max(rounded))
-        mn = float(np.min(rounded))
-        if mx > info.max or mn < info.min:
-            raise ValueError(
-                f"count {mx if mx > info.max else mn} does not fit in int32 "
-                f"[{info.min}, {info.max}]; refusing to wrap to a negative or "
-                "truncated value"
-            )
-    return np.rint(values).astype(np.int32, copy=False)
+    if not values.size:
+        return values.astype(np.int32, copy=False)
+    if not np.isfinite(values).all():
+        raise ValueError("counts must be finite; found NaN or infinity")
+    if np.any(values < 0):
+        raise ValueError("counts must be nonnegative")
+    rounded = np.rint(values)
+    if not np.allclose(values, rounded, rtol=0.0, atol=1e-6):
+        raise ValueError(
+            "counts must be integer-valued; normalized or log-transformed "
+            "matrices cannot be exported as 10x counts"
+        )
+    info = np.iinfo(np.int32)
+    mx = float(np.max(rounded))
+    mn = float(np.min(rounded))
+    if mx > info.max or mn < info.min:
+        raise ValueError(
+            f"count {mx if mx > info.max else mn} does not fit in int32 "
+            f"[{info.min}, {info.max}]; refusing to wrap to a negative or "
+            "truncated value"
+        )
+    return rounded.astype(np.int32, copy=False)
 
 
 def _as_int_csr(x):
@@ -422,9 +467,13 @@ def read_manifest(path: str | Path) -> list[ManifestRow]:
     base = path.parent
     rows = []
     for item in frame.itertuples(index=False):
-        raw = Path(item.raw_counts)
+        raw_str = str(item.raw_counts).strip()
+        if not raw_str:
+            raise ValueError(f"manifest library {item.library!r} has an empty raw_counts path")
+        raw = Path(raw_str)
         raw = raw if raw.is_absolute() else base / raw
-        bc = Path(item.cell_barcodes) if item.cell_barcodes else None
+        bc_str = str(item.cell_barcodes).strip()
+        bc = Path(bc_str) if bc_str else None
         if bc is not None and not bc.is_absolute():
             bc = base / bc
         if not raw.exists():

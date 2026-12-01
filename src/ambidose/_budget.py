@@ -52,9 +52,14 @@ def _revoke_u_with_expressing_subset(
         return is_u
     n = np.clip(np.asarray(library, dtype=np.float64)[idx], 1e-12, None)
     block = x[idx][:, genes]
-    y = np.asarray(block.toarray() if sparse.issparse(block) else block, dtype=np.float64)
     thresh = float(n.mean()) * np.asarray(chi, dtype=np.float64)[genes]
-    n_hot = np.count_nonzero(y > thresh[None, :], axis=0)
+    if sparse.issparse(block):
+        b = block.tocsr()
+        hot = b.data > thresh[b.indices]
+        n_hot = np.bincount(b.indices[hot], minlength=genes.size)
+    else:
+        y = np.asarray(block, dtype=np.float64)
+        n_hot = np.count_nonzero(y > thresh[None, :], axis=0)
     is_u[genes[n_hot >= int(min_cells)]] = False
     return is_u
 
@@ -94,9 +99,9 @@ def _dose_enrichment_scales(
     sum_sq = np.asarray(rate.multiply(rate).sum(axis=0)).ravel()
     var_rate = np.maximum(sum_sq - idx.size * mean_rate**2, 0.0)
     corr = np.zeros(genes.size, dtype=np.float64)
-    ok = var_rate > 0
+    ok = var_rate > 1e-12 * np.maximum(sum_sq, 1.0)
     corr[ok] = cov[ok] / np.sqrt(var_rate[ok] * var_rho)
-    scales[genes] = np.clip(corr, 0.0, None)
+    scales[genes] = np.clip(corr, 0.0, 1.0)
     return scales
 
 
@@ -349,7 +354,10 @@ def _analytic_anchor_cell_weights(x, idx, library, chi, anchor_mask, dose):
     local_dose = np.asarray(dose, dtype=np.float64)
     mass = float(np.asarray(chi, dtype=np.float64)[anchors].sum())
     dose_rank = pd.Series(local_dose).rank(pct=True, method="average").to_numpy()
+    pos_dose = local_dose > 0
     if idx.size == 0 or mass <= 0:
+        if pos_dose.any():
+            dose_rank = np.where(pos_dose, dose_rank, 0.0)
         return dose_rank, {"reliability": 0.0, "anchor_weight": 0.0}
     n = np.asarray(library, dtype=np.float64)[idx]
     exposure = n * mass
@@ -363,6 +371,8 @@ def _analytic_anchor_cell_weights(x, idx, library, chi, anchor_mask, dose):
     anchor_weight = reliability / (1.0 + reliability)
     anchor_rank = pd.Series(rate).rank(pct=True, method="average").to_numpy()
     weights = (1.0 - anchor_weight) * dose_rank + anchor_weight * anchor_rank
+    if pos_dose.any():
+        weights = np.where(pos_dose, weights, 0.0)
     return weights, {
         "observed_variance": observed_var,
         "sampling_variance": noise_var,
@@ -437,7 +447,8 @@ def _integerize_corrected(raw, corrected, *, gene_keys, dose=None):
         and np.array_equal(raw.indices, corrected.indices)
     ):
         raise RuntimeError("corrected matrix lost raw CSR sparsity alignment")
-    continuous = np.clip(raw.data - corrected.data, 0.0, raw.data)
+    raw_int = np.rint(raw.data).astype(np.int64)
+    continuous = np.clip(raw.data - corrected.data, 0.0, raw_int.astype(np.float64))
     removed = np.floor(continuous).astype(np.int64)
     fractions = continuous - removed
     gene_keys = np.asarray(gene_keys).astype(str)
@@ -446,7 +457,12 @@ def _integerize_corrected(raw, corrected, *, gene_keys, dose=None):
     dose_v = None if dose is None else np.asarray(dose, dtype=np.float64).ravel()
     if dose_v is not None and dose_v.shape != (raw.shape[0],):
         raise ValueError("dose must have one value per cell")
-    for row in range(raw.shape[0]):
+    pos_idx = np.flatnonzero(continuous > 0)
+    if pos_idx.size:
+        changed_rows = np.unique(np.searchsorted(raw.indptr[1:], pos_idx, side="right"))
+    else:
+        changed_rows = np.array([], dtype=np.int64)
+    for row in changed_rows:
         start, stop = int(raw.indptr[row]), int(raw.indptr[row + 1])
         if start == stop:
             continue
@@ -456,7 +472,7 @@ def _integerize_corrected(raw, corrected, *, gene_keys, dose=None):
         target = max(target, 0)
         floor_sum = int(removed[start:stop].sum())
         if floor_sum > target:
-            room = np.rint(raw.data[start:stop]).astype(np.float64)
+            room = raw_int[start:stop].astype(np.float64)
             weights = continuous[start:stop]
             keys = gene_keys[raw.indices[start:stop]]
             removed[start:stop] = _alloc_integer_budget(float(target), room, weights, tie_keys=keys)
@@ -465,18 +481,18 @@ def _integerize_corrected(raw, corrected, *, gene_keys, dose=None):
         if remaining <= 0:
             continue
         local = np.arange(start, stop)
-        eligible = local[removed[start:stop] < raw.data[start:stop]]
+        eligible = local[removed[start:stop] < raw_int[start:stop]]
         order = np.lexsort((gene_keys[raw.indices[eligible]], -fractions[eligible]))
         chosen = eligible[order[:remaining]]
         removed[chosen] += 1
-    corrected.data = raw.data.astype(np.int64) - removed
+    corrected.data = raw_int - removed
     corrected.eliminate_zeros()
     return corrected
 
 
 def _selected_data_positions(x, rows: np.ndarray):
-    """CSR map from selected matrix entries to their positions in ``x.data``."""
-    rows = np.asarray(rows, dtype=np.int64)
+    """CSR map from selected matrix entries to their 1-based positions in ``x.data``."""
+    rows = np.unique(np.asarray(rows, dtype=np.int64))
     counts = np.diff(x.indptr)[rows]
     total = int(counts.sum())
     row_counts = np.zeros(x.shape[0], dtype=np.int64)
@@ -487,7 +503,7 @@ def _selected_data_positions(x, rows: np.ndarray):
     packed_offsets = np.repeat(np.cumsum(counts) - counts, counts)
     data_idx = np.repeat(x.indptr[rows], counts) + np.arange(total, dtype=np.int64) - packed_offsets
     return sparse.csr_matrix(
-        (data_idx, x.indices[data_idx], indptr),
+        (data_idx + 1, x.indices[data_idx], indptr),
         shape=x.shape,
         copy=False,
     )
@@ -522,6 +538,8 @@ def _expand_unsat_cell_carry(
     budget = w * (float(take_g[gidx].sum()) / w_sum)
     gene_w = take_g[gidx]
     names = np.asarray(gene_names).astype(str)[gidx]
+    if not pd.Index(names).is_unique:
+        raise ValueError("gene_names must be unique after string conversion")
     loc = data_positions[idx][:, gidx].tocsr()
     for i in range(idx.size):
         if budget[i] <= 1e-12:
@@ -529,14 +547,14 @@ def _expand_unsat_cell_carry(
         a, b = int(loc.indptr[i]), int(loc.indptr[i + 1])
         if a == b:
             continue
-        data_idx = loc.data[a:b]
+        data_idx = loc.data[a:b] - 1
         local_genes = loc.indices[a:b]
         room = np.rint(x.data[data_idx]).astype(np.int64)
-        take_i = _alloc_integer_budget(
+        take_i = _alloc_integer_budget_validated(
             float(budget[i]),
-            room.astype(float),
+            room,
             gene_w[local_genes],
-            tie_keys=names[local_genes],
+            names[local_genes],
         )
         x.data[data_idx] = room - take_i
 
@@ -571,10 +589,10 @@ def _expand_take_to_cells(
             x, idx, take_sat, weights, data_positions=data_positions, cell_keys=cell_keys
         )
         idx = np.asarray(idx, dtype=np.int64)
-        x.sort_indices()
         if data_positions is None:
+            x.sort_indices()
             data_positions = sparse.csr_matrix(
-                (np.arange(x.nnz, dtype=np.int64), x.indices, x.indptr),
+                (np.arange(1, x.nnz + 1, dtype=np.int64), x.indices, x.indptr),
                 shape=x.shape,
                 copy=False,
             )
@@ -594,11 +612,11 @@ def _expand_take_to_cells(
         raise ValueError("cell_keys must match idx")
     if not pd.Index(keys).is_unique:
         raise ValueError("cell_keys must be unique after string conversion")
-    x.sort_indices()
     if data_positions is None:
+        x.sort_indices()
         data_positions = sparse.csr_matrix(
             (
-                np.arange(x.nnz, dtype=np.int64),
+                np.arange(1, x.nnz + 1, dtype=np.int64),
                 x.indices,
                 x.indptr,
             ),
@@ -613,7 +631,7 @@ def _expand_take_to_cells(
             a, b = int(positions.indptr[j]), int(positions.indptr[j + 1])
             if a == b:
                 continue
-            data_idx = positions.data[a:b]
+            data_idx = positions.data[a:b] - 1
             values = x.data[data_idx]
             has_room = values > 0
             if not has_room.any():

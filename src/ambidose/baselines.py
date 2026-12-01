@@ -136,22 +136,26 @@ def read_cellbender_h5(path: str | Path) -> AnnData:
         latents_key = None
         if "barcode_indices_for_latents" in m:
             latents_key = "barcode_indices_for_latents"
+            d[latents_key] = m[latents_key][()]
         elif "barcodes_analyzed_inds" in m:
             latents_key = "barcodes_analyzed_inds"
-        if latents_key is not None:
             d[latents_key] = m[latents_key][()]
+        elif "droplet_latents" in f and "barcode_indices_for_latents" in f["droplet_latents"]:
+            latents_key = "barcode_indices_for_latents"
+            d[latents_key] = f["droplet_latents"]["barcode_indices_for_latents"][()]
 
     x = sp.csc_matrix((d.pop("data"), d.pop("indices"), d.pop("indptr")), shape=d.pop("shape"))
     x = x.T.tocsr()
-    barcodes = d.pop("barcodes")
-    if np.issubdtype(barcodes.dtype, np.bytes_):
-        barcodes = barcodes.astype(str)
-    gene_names = d.pop("gene_names")
-    if np.issubdtype(gene_names.dtype, np.bytes_):
-        gene_names = gene_names.astype(str)
+    barcodes = [
+        v.decode() if isinstance(v, (bytes, np.bytes_)) else str(v) for v in d.pop("barcodes")
+    ]
+    gene_names = [
+        v.decode() if isinstance(v, (bytes, np.bytes_)) else str(v) for v in d.pop("gene_names")
+    ]
     adata = AnnData(x)
-    adata.obs_names = barcodes.astype(str)
-    adata.var_names = gene_names.astype(str)
+    adata.obs_names = barcodes
+    adata.var_names = gene_names
+    adata.var_names_make_unique()
     for key in ("barcode_indices_for_latents", "barcodes_analyzed_inds"):
         if key not in d:
             continue
@@ -254,6 +258,7 @@ def estimate_dose_global_rho(
     **quantile_kwargs,
 ) -> np.ndarray:
     """One ρ per sample = median of the quantile-floor per-cell ρ; d_c = ρ_s · n_c."""
+    _reject_view(adata, "estimate_dose_global_rho")
     _dose_quantile_from_chi(
         adata,
         sample_key=sample_key,
@@ -295,6 +300,7 @@ def run_scar(
 
     Expects ``var['ambidose_chi']``. Train on cell-labeled droplets only.
     """
+    _reject_view(adata, "run_scar")
     try:
         import torch
         from scvi.external import SCAR
@@ -314,9 +320,12 @@ def run_scar(
     accelerator = "gpu" if torch.cuda.is_available() else "cpu"
     model.train(max_epochs=max_epochs, accelerator=accelerator, batch_size=batch_size)
     den = sparse.csr_matrix(np.asarray(model.get_denoised_counts(), dtype=np.float32))
-    out = sparse.lil_matrix(adata.shape, dtype=np.float32)
-    out[np.flatnonzero(is_cell)] = den
-    adata.layers["scar_denoised"] = out.tocsr()
+    cell_rows = np.flatnonzero(is_cell)
+    row_nnz = np.zeros(adata.n_obs, dtype=np.int64)
+    row_nnz[cell_rows] = np.diff(den.indptr)
+    indptr = np.concatenate([[0], np.cumsum(row_nnz)])
+    out = sparse.csr_matrix((den.data, den.indices, indptr), shape=adata.shape, dtype=np.float32)
+    adata.layers["scar_denoised"] = out
     return adata
 
 
@@ -332,6 +341,7 @@ def run_scvi(
     key_added: str = "X_scvi",
 ) -> AnnData:
     """Train scVI on counts. Optional baseline, not part of AmbiDose."""
+    _reject_view(adata, "run_scvi")
     try:
         import torch
         from scvi.model import SCVI

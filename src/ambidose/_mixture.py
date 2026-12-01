@@ -104,9 +104,10 @@ def _tv_distance(left: np.ndarray, right: np.ndarray) -> float:
 def _simplex(values: np.ndarray, pseudocount: float) -> np.ndarray:
     if pseudocount <= 0:
         raise ValueError("pseudocount must be positive")
-    profile = np.asarray(values, dtype=np.float64) + pseudocount
-    if not np.isfinite(profile).all() or np.any(profile < 0):
+    raw = np.asarray(values, dtype=np.float64)
+    if not np.isfinite(raw).all() or np.any(raw < 0):
         raise ValueError("mixture profile must be finite and nonnegative")
+    profile = raw + pseudocount
     total = profile.sum()
     if total <= 0:
         raise ValueError("mixture profile has non-positive mass")
@@ -435,14 +436,22 @@ def estimate_dose_mixture(
             profile_tv[idx] = _tv_distance(selected_native, ambient_t)
             profile[idx] = selected_profile
             n_genes_ev[idx] = nnz_per_cell[idx]
-        if split_heterogeneous and chi is not None:
-            largest = max(ambient_of, key=lambda t: int(np.count_nonzero(in_sample & (types == t))))
+        if split_heterogeneous and chi is not None and ambient_of:
+            largest = max(
+                ambient_of,
+                key=lambda t: (int(np.count_nonzero(in_sample & (types == t))), str(t)),
+            )
             _, readings = _type_readings(x, n, np.asarray(chi, dtype=np.float64), in_sample, types)
             for cell_type, (per_reference, _stats) in readings.items():
                 if cell_type == largest or cell_type not in ambient_of:
                     continue
                 idx = np.flatnonzero(in_sample & (types == cell_type))
                 idx = idx[n[idx] > 0]
+                reading = float(min(per_reference))
+                umi = max(float(n[idx].sum()), 1e-12)
+                coarse_level = float((rho[idx] * n[idx]).sum() / umi)
+                if reading <= 0 or coarse_level <= 0:
+                    continue
                 fine_rho = _subgroup_rho(
                     x,
                     n,
@@ -453,11 +462,8 @@ def estimate_dose_mixture(
                     initial_rho=initial_rho,
                     pseudocount=pseudocount,
                 )
-                reading = float(min(per_reference))
-                umi = max(float(n[idx].sum()), 1e-12)
-                coarse_level = float((rho[idx] * n[idx]).sum() / umi)
                 fine_level = float((fine_rho * n[idx]).sum() / umi) if fine_rho is not None else 0.0
-                if fine_rho is None or reading <= 0 or coarse_level <= 0 or fine_level <= 0:
+                if fine_rho is None or fine_level <= 0:
                     continue
                 if abs(np.log(fine_level / reading)) < abs(np.log(coarse_level / reading)):
                     rho[idx] = fine_rho

@@ -64,7 +64,7 @@ See {doc}`../tutorials/reports_and_plots` for report contents, plotting, and ana
 ambidose denoise --root /data/runs --output cleaned.h5ad
 ```
 
-The root mode discovers Cell Ranger sample folders (v3+ `outs/` first; v2 layouts still match), estimates each library's ambient profile separately, then concatenates samples over their shared genes. `--cell-barcodes` is intentionally rejected in root mode because barcodes must be paired per sample.
+The root mode discovers Cell Ranger sample folders (v3+ `outs/` first; v2 layouts still match), estimates each library's ambient profile separately, then concatenates samples over their shared genes. `--cell-barcodes` is intentionally rejected in root mode because barcodes must be paired per sample. Multi-sample `--root` and `--manifest` modes use per-library whitelists (with optional `--cell-calling chi` or `off`); `--expected-cells` and `--cell-calling diem|emptydrops|ordmag|force` are supported only for single-sample `--input`.
 
 For per-library external whitelists, use a TSV manifest instead:
 

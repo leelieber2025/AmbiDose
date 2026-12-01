@@ -4,6 +4,24 @@ All notable changes to this project are documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+
+- `_integerize_corrected` rounds near-integer float counts with `np.rint` instead of truncating, preventing negative corrected counts on float matrices within `atol=1e-6`.
+- `_level._type_readings` restricts candidate markers to `chi > 0` genes so zero-`chi` expressed genes cannot hijack cross-type reference markers on shallow or targeted libraries.
+- `_stable_count_order` casts UMI totals to `float64` before negation, fixing unsigned-integer wraparound that sorted 0-UMI empty droplets ahead of cells in `classify_droplets(..., expected_cells=...)`.
+- `denoise(raw=...)` forwards `doublet_exclude_q`, aligns `uns['ambidose_chi']` columns to `out.var_names`, and preserves `EMPTY_TYPE` sentinel handling without converting it to `"<object object ...>"`.
+- `doublet_exclude_q` now excludes high-doublet cells only from type-level means/variances while still estimating per-cell doses for those cells, and uses matched doublet-excluded indices consistently in `subtract()`.
+- `sniff_input` and `find_filtered_barcodes` recognize standard Cell Ranger sample directories containing an `outs/` subdirectory; `read_10x_h5` uses `join="outer", fill_value=0` on multi-genome v2 filtered `.h5` files so single-species cells are preserved.
+- CLI `--input <outs> --cell-calling diem|emptydrops` no longer collides with auto-detected filtered barcodes; multi-sample `--root` / `--manifest` with `--cell-calling chi` passes rejected barcodes as `other_barcodes` and explicitly rejects single-sample-only calling flags (`--expected-cells`, `diem`, `emptydrops`, `ordmag`, `force`).
+- `mark_doublets` runs Scrublet per sample when `sample_key` is set and preserves `pd.NA` predictions; `pl.summary` / `write_report` handle all-NaN doublet scores and close figures safely; `pl.gene_change` plots called cells and rejects duplicated gene names.
+- `_embed_coarse_hvg` falls back cleanly when optional `pynndescent` is missing or fewer than 3 HVGs are selected; `split_type_labels` and `merge_type_labels` preserve real missing values instead of converting them to `"nan"`/`"None"`.
+- Fixed additional edge cases: `estimate_dose_mixture` on all-zero cells, `estimate_dose_adaptive` on zero-UMI cells, `_calibrate_ratio_quantile` with no positive empty ratios, `diagnose_dose_disagreement` mean calculation for `mixture_converged_fraction_disagreement`, `_dose_enrichment_scales` `[0, 1]` clipping and variance cancellation guard, integer squaring overflow in `_nb2_phi_from_empty` and `_type_sd`, `_atomic_obs_uns` view preservation, `inspect_input` generator/COO/0-obs handling, `_jsonable` serialization of `np.bool_`/`Path`/`set`, `read_cellbender_h5` vlen-bytes/v0.3 `droplet_latents/` support, `barnyard_kill_row` mean denominators, and `leakage_by_species` custom `droplet_key` reporting.
+
+### Changed
+
+- Eliminated large unguarded dense allocations in `_revoke_u_with_expressing_subset`, `_cross_type_anchor_mask`, `_mle_rho_on_genes`, and `_calibrate_ratio_quantile`, and replaced the `(M, chunk_size)` broadcast in `_mc_bin_pvals` with `np.searchsorted`.
+- `cli.py` computes `summarize(adata)` once per run (passed to `write_report` and `write_summary_json`), and `io.py` lazily imports `scanpy` to speed up CLI startup.
+
 ## [0.5.15] - 2026-11-11
 
 ### Fixed

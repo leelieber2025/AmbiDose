@@ -2,14 +2,12 @@
 
 from __future__ import annotations
 
-import contextlib
-
 import numpy as np
 import pandas as pd
 from anndata import AnnData
 from scipy import sparse
 
-from .pp import DROPLET_KEY, _reject_view, require_run_keys
+from .pp import DROPLET_KEY, _reject_view
 
 MIN_MARKERS_PRESENT = 3
 COARSE_MARKERS = {
@@ -99,12 +97,16 @@ def leakage_by_species(
     umi = umi_by_genome(adata, genome_key=genome_key, layer=layer)
     species = adata.obs[species_key].astype(str)
     key = droplet_key
-    if key == DROPLET_KEY:
-        with contextlib.suppress(KeyError):
-            key, _ = require_run_keys(adata)
+    stored_key = (
+        adata.uns["ambidose"].get("droplet_key")
+        if isinstance(adata.uns.get("ambidose"), dict)
+        else None
+    )
+    if key == DROPLET_KEY and stored_key is not None:
+        key = str(stored_key)
     if key in adata.obs:
         cells = adata.obs[key].astype(str).to_numpy() == cell_label
-    elif isinstance(adata.uns.get("ambidose"), dict) and "droplet_key" in adata.uns["ambidose"]:
+    elif stored_key is not None:
         raise KeyError(
             f"obs[{key!r}] missing after denoise(); leakage_by_species "
             "refuses to treat every barcode as a cell"
@@ -283,10 +285,12 @@ def barnyard_kill_row(
     umi_d = umi_d.reindex(index=umi_r.index, columns=umi_r.columns).fillna(0.0)
     species = raw.obs[species_key].astype(str)
     off_raw = on_raw = off_den = on_den = 0.0
+    n_cells = 0
     for sp in umi_r.columns.astype(str):
         mask = species.to_numpy() == sp
         if not mask.any():
             continue
+        n_cells += int(mask.sum())
         tot_r = umi_r.loc[mask].sum(axis=1)
         own_r = umi_r.loc[mask, sp]
         tot_d = umi_d.loc[mask].sum(axis=1)
@@ -327,8 +331,8 @@ def barnyard_kill_row(
         "ers": float(spec),
         "precision": float(prec),
         "n_inflated": n_inflated(raw, den, layer=layer),
-        "off_umi_mean": float(off_den / max(len(raw), 1)),
-        "on_umi_mean": float(on_den / max(len(raw), 1)),
+        "off_umi_mean": float(off_den / max(n_cells, 1)),
+        "on_umi_mean": float(on_den / max(n_cells, 1)),
     }
 
 

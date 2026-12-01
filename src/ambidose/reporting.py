@@ -38,7 +38,11 @@ def _jsonable(value):
         return {str(k): _jsonable(v) for k, v in value.items()}
     if isinstance(value, (list, tuple)):
         return [_jsonable(v) for v in value]
-    if isinstance(value, (np.integer, np.floating)):
+    if isinstance(value, (set, frozenset)):
+        return [_jsonable(v) for v in sorted(value, key=str)]
+    if isinstance(value, Path):
+        return str(value)
+    if isinstance(value, (np.integer, np.floating, np.bool_)):
         return value.item()
     if isinstance(value, np.ndarray):
         return value.tolist()
@@ -129,10 +133,10 @@ def summarize(adata: AnnData, *, layer: str | None = None) -> dict:
             if sparse.issparse(adata.layers[layer])
             else sparse.csr_matrix(adata.layers[layer])
         )
-        raw_total = float(raw[is_cell].sum())
-        removed = float(raw[is_cell].sum() - den[is_cell].sum())
         raw_per_cell = np.asarray(raw.sum(axis=1)).ravel().astype(float)
         den_per_cell = np.asarray(den.sum(axis=1)).ravel().astype(float)
+        raw_total = float(raw_per_cell[is_cell].sum())
+        removed = float(raw_total - float(den_per_cell[is_cell].sum()))
         removed_per_cell = raw_per_cell - den_per_cell
         retention = np.ones(adata.n_obs, dtype=float)
         positive_raw = raw_per_cell > 0
@@ -155,7 +159,8 @@ def summarize(adata: AnnData, *, layer: str | None = None) -> dict:
         )
         out["total_removed_umi"] = removed
         out["total_removed_fraction"] = removed / raw_total if raw_total else 0.0
-        out["n_inflated"] = int((den > raw).nnz)
+        diff = (den.astype(np.float64) - raw.astype(np.float64)).tocsr()
+        out["n_inflated"] = int(np.count_nonzero(diff.data > 1e-6))
         gene_removed = (
             adata.var["ambidose_removed_umi"].to_numpy(dtype=float)
             if "ambidose_removed_umi" in adata.var
@@ -224,11 +229,12 @@ def _report_diagnostics(uns) -> dict:
     return out
 
 
-def write_summary_json(adata: AnnData, path: str | Path) -> Path:
+def write_summary_json(adata: AnnData, path: str | Path, *, summary: dict | None = None) -> Path:
     """Write :func:`summarize` as JSON."""
     out = Path(path)
     out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_text(json.dumps(summarize(adata), indent=2, sort_keys=True) + "\n")
+    data = summarize(adata) if summary is None else summary
+    out.write_text(json.dumps(_jsonable(data), indent=2, sort_keys=True) + "\n")
     return out
 
 
@@ -258,6 +264,10 @@ def inspect_input(path: str | Path, *, cell_barcodes=None, empty_umi_max: int = 
     """Inspect one input without mutating it or running denoising."""
     resolved = sniff_input(path)
     if resolved.kind == "root":
+        if cell_barcodes is not None:
+            raise ValueError(
+                "cell_barcodes is only supported for single-sample inputs, not multi-sample roots"
+            )
         libraries = {
             name: inspect_input(lib_path, empty_umi_max=empty_umi_max)
             for name, lib_path in (resolved.samples or {}).items()
@@ -281,17 +291,23 @@ def inspect_input(path: str | Path, *, cell_barcodes=None, empty_umi_max: int = 
     barcodes = read_10x_barcodes(source) if isinstance(source, (str, Path)) else source
     totals = np.asarray(adata.X.sum(axis=1)).ravel()
     empty_candidates = (totals > 0) & (totals <= empty_umi_max)
+    wanted: set[str] | None = None
+    obs_norm: list[str] | None = None
     if barcodes is not None:
-        wanted_for_empty = {normalize_barcode(x) for x in barcodes}
-        in_whitelist = np.array(
-            [normalize_barcode(x) in wanted_for_empty for x in adata.obs_names.astype(str)]
-        )
+        wanted = {normalize_barcode(x) for x in barcodes}
+        obs_norm = [normalize_barcode(x) for x in adata.obs_names.astype(str)]
+        in_whitelist = np.array([x in wanted for x in obs_norm], dtype=bool)
         empty_candidates &= ~in_whitelist
-    matrix_bytes = (
-        adata.X.data.nbytes + adata.X.indices.nbytes + adata.X.indptr.nbytes
-        if sparse.issparse(adata.X)
-        else adata.X.nbytes
-    )
+    if sparse.issparse(adata.X):
+        if adata.X.format in ("csr", "csc"):
+            matrix_bytes = adata.X.data.nbytes + adata.X.indices.nbytes + adata.X.indptr.nbytes
+        elif adata.X.format == "coo":
+            matrix_bytes = adata.X.data.nbytes + adata.X.row.nbytes + adata.X.col.nbytes
+        else:
+            x_csr = adata.X.tocsr()
+            matrix_bytes = x_csr.data.nbytes + x_csr.indices.nbytes + x_csr.indptr.nbytes
+    else:
+        matrix_bytes = np.asarray(adata.X).nbytes
     report = {
         "kind": resolved.kind,
         "input": str(Path(path)),
@@ -315,10 +331,8 @@ def inspect_input(path: str | Path, *, cell_barcodes=None, empty_umi_max: int = 
         "gene_symbol_style": guess_gene_symbol_style(adata.var_names),
         "obs_columns": [str(x) for x in adata.obs.columns],
     }
-    if barcodes is not None:
-        wanted = {normalize_barcode(x) for x in barcodes}
-        observed = {normalize_barcode(x) for x in adata.obs_names}
-        matched = len(wanted & observed)
+    if wanted is not None and obs_norm is not None:
+        matched = len(wanted & set(obs_norm))
         report.update(
             n_whitelist=int(len(wanted)),
             n_whitelist_matched=int(matched),
@@ -349,7 +363,7 @@ def write_inspection_json(report: dict, path: str | Path) -> Path:
     return out
 
 
-def write_report(adata: AnnData, path: str | Path) -> Path:
+def write_report(adata: AnnData, path: str | Path, *, summary: dict | None = None) -> Path:
     """Write a self-contained HTML QC report for a completed run."""
     import matplotlib.pyplot as plt
 
@@ -357,21 +371,24 @@ def write_report(adata: AnnData, path: str | Path) -> Path:
 
     fig = pl.summary(adata)
     buffer = BytesIO()
-    fig.savefig(buffer, format="png", dpi=140, bbox_inches="tight")
-    plt.close(fig)
+    try:
+        fig.savefig(buffer, format="png", dpi=140, bbox_inches="tight")
+    finally:
+        plt.close(fig)
     image = b64encode(buffer.getvalue()).decode("ascii")
-    data = summarize(adata)
+    data = summarize(adata) if summary is None else summary
     rows = "".join(
         f"<tr><th>{escape(str(k))}</th><td>{escape(str(v))}</td></tr>"
         for k, v in data.items()
         if not isinstance(v, (dict, list))
     )
-    payload = escape(json.dumps(data, indent=2, sort_keys=True))
+    payload = escape(json.dumps(_jsonable(data), indent=2, sort_keys=True))
     n_ok = data.get("n_trust_ok")
     n_cells = data.get("n_cells")
+    layer_name = escape(str(data.get("layer_out", "ambidose_denoised")))
     banner = (
         "<p><strong>How to read ambient-fraction QC.</strong> "
-        "Corrected counts are stored in <code>ambidose_denoised</code>. "
+        f"Corrected counts are stored in <code>{layer_name}</code>. "
         "<code>ambidose_rho_trust</code> identifies cells where "
         "<code>ambidose_rho</code> should be interpreted cautiously. "
         "These flags are not cell-filtering recommendations.</p>"

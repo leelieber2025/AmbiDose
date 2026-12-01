@@ -24,7 +24,6 @@ from ._shared import (
     MIN_TYPE_CELLS,
     OWNER_GAP_SE_Z,
     _available_ram_bytes,
-    _dense_chunk_columns,
     _require_ram,
     _thread_worker_count,
 )
@@ -154,16 +153,6 @@ STRUCTURE_NULL_MIN_DRAWS = 200
 STRUCTURE_NULL_MAX_PERMS = 20
 STRUCTURE_NULL_GENES = 256
 STRUCTURE_CHUNK = 3000
-
-
-def _structure_chunk_genes(n_cells: int, n_cand: int) -> int:
-    """Gene block size for target/fitted/LAPACK and residual temporaries."""
-    return _dense_chunk_columns(
-        n_cells,
-        n_cand,
-        arrays_per_value=5,
-        max_cols=STRUCTURE_CHUNK,
-    )
 
 
 def _ols_r2(
@@ -451,7 +440,7 @@ def _cross_type_anchor_mask(
         protect = np.zeros(n_genes, dtype=bool)
         if anchor_pool.size >= 8:
             y_anchor = float(np.asarray(x[idx][:, anchor_pool].sum()))
-            mass_anchor = float((n[idx, None] * chi[anchor_pool][None, :]).sum())
+            mass_anchor = float(n[idx].sum()) * float(chi[anchor_pool].sum())
             rho_t_anchor = y_anchor / mass_anchor if mass_anchor > 0 else float("nan")
             if np.isfinite(rho_t_anchor) and rho_t_anchor >= min_rho_t_anchor:
                 n_bar_t = float(n[idx].mean())
@@ -465,7 +454,13 @@ def _cross_type_anchor_mask(
                     calibrate_null=True,
                     n_jobs=n_jobs,
                 )
-                r_t = mean_t[cand] / (n_bar_t * chi[cand])
+                expected_cand = n_bar_t * chi[cand]
+                r_t = np.divide(
+                    mean_t[cand],
+                    expected_cand,
+                    out=np.zeros_like(expected_cand),
+                    where=expected_cand > 0,
+                )
                 protect[cand[(r_t > k * rho_t_anchor) & has_structure[cand]]] = True
         extra[t] = protect
     return extra
@@ -492,7 +487,7 @@ def _type_means(x, types: np.ndarray) -> dict[str, np.ndarray]:
 def _type_sd(x, idx: np.ndarray, mean: np.ndarray) -> np.ndarray:
     """Bessel-corrected per-gene sample sd on one type's cells."""
     nt = idx.size
-    sq = x[idx].copy()
+    sq = x[idx].astype(np.float64, copy=True)
     sq.data **= 2
     m2 = np.asarray(sq.mean(axis=0)).ravel()
     var = np.maximum(m2 - mean**2, 0.0) * (nt / max(nt - 1, 1))

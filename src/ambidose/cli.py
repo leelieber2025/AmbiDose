@@ -156,7 +156,7 @@ def main(argv: list[str] | None = None) -> int:
             return _estimate_chi(args)
         if args.cmd == "denoise":
             return _denoise(args)
-    except (FileNotFoundError, ValueError) as exc:
+    except (FileNotFoundError, KeyError, ValueError) as exc:
         raise SystemExit(str(exc)) from None
     parser.error(f"unknown command {args.cmd}")
     return 2
@@ -170,6 +170,8 @@ def _inspect(args: argparse.Namespace) -> int:
 
     if sum(value is not None for value in (args.input, args.manifest)) != 1:
         raise SystemExit("pass exactly one of --input or --manifest")
+    if args.manifest and args.cell_barcodes:
+        raise SystemExit("--cell-barcodes is for single-sample --input, not --manifest")
     if args.manifest:
         libraries = {
             row.library: inspect_input(
@@ -337,9 +339,23 @@ def _denoise_root(args: argparse.Namespace):
     import pandas as pd
     from anndata import concat
 
-    from .io import find_10x_mtx_samples, find_filtered_barcodes, read_10x_barcodes, read_10x_mtx
+    from .io import (
+        find_10x_mtx_samples,
+        find_filtered_barcodes,
+        normalize_barcode,
+        read_10x_barcodes,
+        read_10x_mtx,
+    )
     from .pp import CHI_KEY, call_cells, classify_droplets, estimate_chi
 
+    if args.expected_cells is not None:
+        raise SystemExit("--expected-cells is only supported for single-sample --input")
+    calling = None if args.cell_calling is None else str(args.cell_calling).strip().lower()
+    if calling not in (None, "off", "chi"):
+        raise SystemExit(
+            f"--cell-calling {calling!r} is only supported for single-sample --input; "
+            "multi-sample --root uses per-library Cell Ranger filtered barcodes (with optional --cell-calling chi)"
+        )
     sample_key = args.sample_key or "sample"
     found = find_10x_mtx_samples(args.root)
     if not found:
@@ -353,19 +369,24 @@ def _denoise_root(args: argparse.Namespace):
         if bc is not None:
             print(f"  auto-detected filtered barcodes at {bc}")
             whitelist = read_10x_barcodes(bc)
-            if str(args.cell_calling).strip().lower() == "chi":
+            rejected = None
+            if calling == "chi":
                 print("  trimming filtered barcodes against soup", flush=True)
-                whitelist = call_cells(
+                trimmed = call_cells(
                     ad,
                     method="chi",
                     cell_barcodes=whitelist,
                     max_cells=args.max_cells,
                     lower=args.empty_umi_max if args.empty_umi_max is not None else 100,
                 )
+                kept_norm = {normalize_barcode(b) for b in trimmed}
+                rejected = [b for b in whitelist if normalize_barcode(b) not in kept_norm]
+                whitelist = trimmed
             classify_droplets(
                 ad,
                 empty_umi_max=args.empty_umi_max,
                 cell_barcodes=whitelist,
+                other_barcodes=rejected,
             )
         else:
             raise SystemExit(
@@ -403,9 +424,17 @@ def _denoise_manifest(args: argparse.Namespace):
     import pandas as pd
     from anndata import concat
 
-    from .io import read_manifest
+    from .io import normalize_barcode, read_manifest
     from .pp import CHI_KEY, call_cells, classify_droplets, estimate_chi
 
+    if args.expected_cells is not None:
+        raise SystemExit("--expected-cells is only supported for single-sample --input")
+    calling = None if args.cell_calling is None else str(args.cell_calling).strip().lower()
+    if calling not in (None, "off", "chi"):
+        raise SystemExit(
+            f"--cell-calling {calling!r} is only supported for single-sample --input; "
+            "multi-sample --manifest uses per-library whitelists (with optional --cell-calling chi)"
+        )
     sample_key = args.sample_key or "sample"
     rows = read_manifest(args.manifest)
     blocks = []
@@ -413,6 +442,8 @@ def _denoise_manifest(args: argparse.Namespace):
     for number, row in enumerate(rows, start=1):
         print(f"[{number}/{len(rows)}] library {row.library}: reading raw counts")
         adata, detected = _load(row.raw_counts)
+        if not adata.var_names.is_unique:
+            adata.var_names_make_unique()
         source = row.cell_barcodes or detected
         if source is None:
             raise SystemExit(
@@ -420,19 +451,24 @@ def _denoise_manifest(args: argparse.Namespace):
                 "raw matrix; UMI-threshold cell calling is not a product path"
             )
         whitelist = _read_barcode_file(source)
-        if str(args.cell_calling).strip().lower() == "chi":
+        rejected = None
+        if calling == "chi":
             print(f"[{number}/{len(rows)}] trimming filtered barcodes against soup", flush=True)
-            whitelist = call_cells(
+            trimmed = call_cells(
                 adata,
                 method="chi",
                 cell_barcodes=whitelist,
                 max_cells=args.max_cells,
                 lower=args.empty_umi_max if args.empty_umi_max is not None else 100,
             )
+            kept_norm = {normalize_barcode(b) for b in trimmed}
+            rejected = [b for b in whitelist if normalize_barcode(b) not in kept_norm]
+            whitelist = trimmed
         classify_droplets(
             adata,
             empty_umi_max=args.empty_umi_max,
             cell_barcodes=whitelist,
+            other_barcodes=rejected,
         )
         estimate_chi(adata, sample_key=None)
         keep = adata.obs["ambidose_droplet"].astype(str).isin(["empty", "cell"])
@@ -464,10 +500,15 @@ def _print_run_summary(data: dict) -> None:
     """Print post-processing results not already shown by denoise()."""
     removed = data.get("total_removed_fraction")
     median_removed = data.get("median_actual_removed_umi")
-    if removed is not None:
+    if removed is not None and median_removed is not None:
         print(
             f"ambidose: removed {100.0 * removed:.1f}% of cell UMIs "
             f"(median {median_removed:.1f} UMI per cell)",
+            file=sys.stderr,
+        )
+    elif removed is not None:
+        print(
+            f"ambidose: removed {100.0 * removed:.1f}% of cell UMIs",
             file=sys.stderr,
         )
     if data.get("doublet_marking_run"):
@@ -526,6 +567,9 @@ def _denoise(args: argparse.Namespace) -> int:
                     "outs/ directory with filtered barcodes"
                 )
             print(f"[2/6] using external whitelist {src} (--cell-calling off)")
+        elif cell_calling in ("diem", "emptydrops") and args.cell_barcodes is None:
+            print(f"[2/6] calling cells with {cell_calling}", flush=True)
+            detected_barcodes = None
         elif src is not None:
             label = (
                 "external whitelist"
@@ -535,8 +579,8 @@ def _denoise(args: argparse.Namespace) -> int:
             print(f"[2/6] using {label} {src}")
             if cell_calling == "chi":
                 print("[2/6] trimming that list against empty-droplet χ", flush=True)
-        elif cell_calling in ("diem", "emptydrops") or cell_calling is None:
-            cell_calling = cell_calling or "diem"
+        elif cell_calling is None:
+            cell_calling = "diem"
             print(f"[2/6] calling cells with {cell_calling}", flush=True)
             detected_barcodes = None
         elif args.cell_barcodes is None:
@@ -573,6 +617,7 @@ def _denoise(args: argparse.Namespace) -> int:
             flush=True,
         )
         mark_doublets(adata, type_key=type_col, sample_key=sample_key, layer="raw_counts")
+    summary = summarize(adata)
     report_path = args.report
     if report_path is None:
         out_path = Path(args.output)
@@ -582,12 +627,12 @@ def _denoise(args: argparse.Namespace) -> int:
             else out_path.with_name(out_path.stem + "_report.html")
         )
     if str(report_path).strip().lower() != "off":
-        write_report(adata, report_path)
+        write_report(adata, report_path, summary=summary)
         get_logger().info("QC report: %s", report_path)
         print(report_path)
-    _print_run_summary(summarize(adata))
+    _print_run_summary(summary)
     if args.summary_json:
-        write_summary_json(adata, args.summary_json)
+        write_summary_json(adata, args.summary_json, summary=summary)
         print(args.summary_json)
     print("[6/6] writing output")
     require_run_keys(adata)

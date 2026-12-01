@@ -1,11 +1,13 @@
-"""Cross-type check of each type's ambient level (diagnostic only).
+"""Cross-type check of each type's ambient level.
 
 The level of ``rho`` within a type is weakly identified: the mixture
 likelihood is flat along ``p' = (1 - s) p + s a`` and the empty-droplet ``chi``
 differs from the in-cell ambient gene by gene. This module gives an
 independent, count-based reading of each type's level from genes that other
-types express and this type should not. It never changes ``rho`` or the
-dose; it only reports where the executed level is far above that reading.
+types express and this type should not. It is used both to report where the
+executed level is far above that reading (``cross_type_level_check``) and by
+``estimate_dose_mixture(..., split_heterogeneous=True)`` to evaluate whether
+sub-group splitting improves agreement with the cross-type reading.
 
 For a reference type ``u`` take the genes most enriched in ``u`` relative to
 ``chi``. In another type ``t`` those genes are, to first order, ambient, so
@@ -42,9 +44,17 @@ LEVEL_RISK_RATIO = 2.0
 
 
 def _weighted_median(values: np.ndarray, weights: np.ndarray) -> float:
+    values = np.asarray(values, dtype=np.float64)
+    weights = np.asarray(weights, dtype=np.float64)
+    valid = np.isfinite(values) & np.isfinite(weights) & (weights > 0)
+    if not valid.any():
+        return float("nan")
+    values = values[valid]
+    weights = weights[valid]
     order = np.argsort(values)
     cum = np.cumsum(weights[order]) / weights.sum()
-    return float(values[order][np.searchsorted(cum, 0.5)])
+    idx = min(int(np.searchsorted(cum, 0.5)), values.size - 1)
+    return float(values[order][idx])
 
 
 def _type_readings(x, n, chi, in_sample, types):
@@ -69,7 +79,10 @@ def _type_readings(x, n, chi, in_sample, types):
     out: dict[object, tuple] = {}
     if len(stats) < LEVEL_MIN_REFERENCES + 1:
         return stats, out
-    top = np.argsort(-chi)[:LEVEL_TOP_GENES]
+    pos = np.flatnonzero(chi > 0)
+    if pos.size == 0:
+        return stats, out
+    top = pos[np.argsort(-chi[pos])[:LEVEL_TOP_GENES]]
     markers: dict[object, np.ndarray] = {}
     for u, d in stats.items():
         profile = d["mean"] / max(float(d["mean"].sum()), 1e-12)

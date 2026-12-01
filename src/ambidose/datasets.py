@@ -12,7 +12,7 @@ import pandas as pd
 from anndata import AnnData, concat
 from scipy import sparse
 
-from ._shared import EMPTY_TYPES, _validated_type_values
+from ._shared import EMPTY_TYPES, _reject_view, _validated_type_values
 
 
 def make_toy(
@@ -272,11 +272,12 @@ def split_type_labels(
     """
     if n_splits < 2:
         raise ValueError("n_splits must be at least 2")
+    _reject_view(adata, "split_type_labels")
     if type_key not in adata.obs:
         raise KeyError(type_key)
     rng = np.random.default_rng(seed)
     labels = _validated_type_values(adata, type_key).to_numpy()
-    src = adata.obs[type_key].astype(str).to_numpy()
+    src = adata.obs[type_key].astype(object).to_numpy()
     out = src.copy()
     is_cell = _cell_mask(adata)
     cell_labels = labels[is_cell]
@@ -302,10 +303,11 @@ def merge_type_labels(
     Missing values and blank strings stay missing. Literal labels such as
     ``"none"`` and ``"nan"`` are types.
     """
+    _reject_view(adata, "merge_type_labels")
     if type_key not in adata.obs:
         raise KeyError(type_key)
     labels = _validated_type_values(adata, type_key).to_numpy()
-    src = adata.obs[type_key].astype(str).to_numpy()
+    src = adata.obs[type_key].astype(object).to_numpy()
     out = src.copy()
     is_cell = _cell_mask(adata)
     cell_types = is_cell & np.array([t not in EMPTY_TYPES for t in labels], dtype=bool)

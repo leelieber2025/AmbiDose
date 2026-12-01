@@ -6,46 +6,7 @@ import numpy as np
 import pandas as pd
 from anndata import AnnData
 
-from ._budget import (
-    _alloc_budget as _alloc_budget,
-)
-from ._budget import (
-    _alloc_integer_budget as _alloc_integer_budget,
-)
-from ._budget import (
-    _subtract_row as _subtract_row,
-)
-from ._dose import (
-    _rho_from_chi as _rho_from_chi,
-)
-from ._dose import (
-    _top_chi_indices as _top_chi_indices,
-)
-from ._dose import (
-    diagnose_dose_disagreement as diagnose_dose_disagreement,
-)
-from ._dose import (
-    estimate_dose as estimate_dose,
-)
-from ._dose import (
-    q_abs_scale as q_abs_scale,
-)
 from ._droplets import _has_variable_gene
-from ._mixture import (
-    _two_component_mixture_em as _two_component_mixture_em,
-)
-from ._mixture import (
-    estimate_dose_mixture as estimate_dose_mixture,
-)
-from ._ownership import (
-    _complete_linkage_labels as _complete_linkage_labels,
-)
-from ._ownership import (
-    _cross_cell_structure_mask as _cross_cell_structure_mask,
-)
-from ._ownership import (
-    _type_means as _type_means,
-)
 from ._shared import (
     CLUSTER_KEY,
     DROPLET_KEY,
@@ -57,23 +18,12 @@ from ._shared import (
     MEDIUM_N_DENSITY_POPS,
     TYPING_FAST_N_CELLS,
     _record_cluster_diag,
+    _reject_view,
     _sample_storage_id,
     _stable_subsample_indices,
     _validated_sample_values,
     _validated_type_values,
     get_logger,
-)
-from ._shared import (
-    SHRINK_K as SHRINK_K,
-)
-from ._shared import (
-    _dense_chunk_columns as _dense_chunk_columns,
-)
-from ._shared import (
-    _require_ram as _require_ram,
-)
-from ._shared import (
-    _thread_worker_count as _thread_worker_count,
 )
 
 
@@ -101,12 +51,15 @@ def _embed_coarse_hvg(sub: AnnData, *, typing_fast: bool) -> AnnData:
         hv = sub.var["highly_variable"].to_numpy()
     except IndexError:
         hv = np.zeros(sub.n_vars, dtype=bool)
-    sub_hvg = sub[:, hv].copy() if hv.any() else sub
+    sub_hvg = sub[:, hv].copy() if int(hv.sum()) >= 3 else sub
     if typing_fast:
         sc.pp.scale(sub_hvg, max_value=10, zero_center=False)
     else:
         sc.pp.scale(sub_hvg, max_value=10)
-    n_comps = max(2, min(30, sub_hvg.n_vars - 1, sub_hvg.n_obs - 1))
+    n_comps_ceiling = min(30, sub_hvg.n_vars - 1, sub_hvg.n_obs - 1)
+    if n_comps_ceiling < 2:
+        raise ValueError("coarse embedding needs at least 3 cells and 3 genes")
+    n_comps = n_comps_ceiling
     pca_kw = {"n_comps": n_comps}
     if typing_fast:
         pca_kw["zero_center"] = False
@@ -115,7 +68,7 @@ def _embed_coarse_hvg(sub: AnnData, *, typing_fast: bool) -> AnnData:
     if typing_fast:
         try:
             sc.pp.neighbors(sub_hvg, n_neighbors=n_neighbors, transformer="pynndescent")
-        except TypeError:
+        except (TypeError, ImportError):
             sc.pp.neighbors(sub_hvg, n_neighbors=n_neighbors)
     else:
         sc.pp.neighbors(sub_hvg, n_neighbors=n_neighbors)
@@ -385,6 +338,7 @@ def resolve_type_key(
     typing_fast: bool = True,
 ) -> str:
     """Return coarse types; automatic groups are resolved per library."""
+    _reject_view(adata, "resolve_type_key")
     if type_key is not None:
         if type_key not in adata.obs.columns:
             raise KeyError(f"{type_key!r} missing on obs")
