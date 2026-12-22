@@ -294,7 +294,8 @@ def test_invariance_to_cell_order_permutation_large_scale():
 
 def test_cli_root_and_manifest_max_cells_with_and_without_chi(tmp_path, monkeypatch):
     """--root/--manifest with --max-cells requires --cell-calling chi, and works when chi is set."""
-    monkeypatch.setattr(ad.settings, "allow_write_nullable_strings", True)
+    if hasattr(ad.settings, "allow_write_nullable_strings"):
+        monkeypatch.setattr(ad.settings, "allow_write_nullable_strings", True)
 
     # Without --cell-calling chi, --max-cells must fail early before reading data.
     with pytest.raises(SystemExit, match="--max-cells with --root requires --cell-calling chi"):
