@@ -283,7 +283,9 @@ def subtract(
                 lam_e, knee_e = _stored_empty_stats(adata, s)
             types_s_all = np.where(in_s, types, EMPTY_TYPE)
             type_names_s = sorted(pd.unique(types[in_s]), key=str)
-            type_indices_s = {t: np.flatnonzero(in_s & (types == t)) for t in type_names_s}
+            order_s = np.argsort(obs_keys.to_numpy(), kind="stable")
+            order_s = order_s[in_s[order_s]]
+            type_indices_s = {t: order_s[types[order_s] == t] for t in type_names_s}
             doublet_scores = None
             if doublet_exclude_q is not None and "ambidose_doublet_score" in adata.obs.columns:
                 doublet_scores = adata.obs["ambidose_doublet_score"].to_numpy(dtype=np.float64)

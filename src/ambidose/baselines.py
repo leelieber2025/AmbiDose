@@ -192,7 +192,9 @@ def cluster_cells(
         mask = np.ones(adata.n_obs, dtype=bool)
     cell_idx = np.flatnonzero(mask)
     if cell_idx.size > 1:
-        cell_idx = cell_idx[np.argsort(adata.obs_names.astype(str).to_numpy()[cell_idx], kind="stable")]
+        cell_idx = cell_idx[
+            np.argsort(adata.obs_names.astype(str).to_numpy()[cell_idx], kind="stable")
+        ]
     ad = adata[cell_idx].copy()
     if layer is not None:
         ad.X = ad.layers[layer]

@@ -16,6 +16,8 @@ from ambidose._dose import _dose_quantile_from_chi, estimate_dose
 from ambidose._mixture import estimate_dose_mixture
 from ambidose._shared import CHI_KEY, DOSE_KEY, DROPLET_KEY, RHO_KEY, _available_ram_bytes
 from ambidose._typing import _resolve_coarse_resolution
+from ambidose.cli import main as cli_main
+from ambidose.io import write_10x_mtx
 from ambidose.pp import denoise, estimate_chi
 
 
@@ -234,28 +236,129 @@ def test_whitelist_with_max_cells_raises():
 
 
 def test_failed_denoise_rolls_back_droplet_labels(monkeypatch):
-    """If denoise() fails after droplet classification, rerunning with valid args must work."""
+    """If denoise() fails mid-run, both added and overwritten obs columns are restored."""
     base = _make_multitype_adata(n_types=2, n_per_type=30, n_empty=60, n_genes=60, seed=61)
     whitelist = base.obs_names[base.obs[DROPLET_KEY] == "cell"].tolist()
     del base.obs[DROPLET_KEY]
+    base.obs["n_umi"] = -1.0
 
     import ambidose._denoise as denoise_mod
 
     def boom(*args, **kwargs):
         raise RuntimeError("injected mid-run failure")
 
-    monkeypatch.setattr(denoise_mod, "estimate_chi", boom)
+    # Fail after estimate_dose_adaptive (which overwrites obs['n_umi']).
+    monkeypatch.setattr(denoise_mod, "subtract", boom)
     with pytest.raises(RuntimeError, match="injected mid-run failure"):
         denoise(base, cell_barcodes=whitelist, type_key="cell_type", sample_key=None)
 
     assert DROPLET_KEY not in base.obs.columns
     assert CHI_KEY not in base.var.columns
     assert "ambidose" not in base.uns
+    np.testing.assert_array_equal(base.obs["n_umi"].to_numpy(), np.full(base.n_obs, -1.0))
 
-    # Restore estimate_chi and verify rerun succeeds cleanly on the same object.
+    # Restore subtract and verify rerun succeeds cleanly on the same object.
     monkeypatch.undo()
     denoise(base, cell_barcodes=whitelist, type_key="cell_type", sample_key=None)
     assert base.uns["ambidose"]["completed"] is True
+
+
+def test_invariance_to_cell_order_permutation_large_scale():
+    """6 types x 2000 genes with high ambient must have zero element diffs after row shuffle."""
+    rng = np.random.default_rng(83)
+    base = _make_multitype_adata(
+        n_types=6,
+        n_per_type=60,
+        n_empty=150,
+        n_genes=2000,
+        seed=83,
+        ambient_range=(200, 300),
+        empty_range=(40, 60),
+    )
+    perm = rng.permutation(base.n_obs)
+    inv = np.argsort(perm)
+
+    a1 = base.copy()
+    a2 = base[perm].copy()
+    denoise(a1, type_key="cell_type", sample_key=None)
+    denoise(a2, type_key="cell_type", sample_key=None)
+
+    np.testing.assert_array_equal(a1.X.toarray(), a2.X.toarray()[inv])
+    np.testing.assert_allclose(
+        a1.obs[DOSE_KEY].to_numpy(),
+        a2.obs[DOSE_KEY].to_numpy()[inv],
+        rtol=0,
+        atol=1e-10,
+    )
+
+
+def test_cli_root_and_manifest_max_cells_with_and_without_chi(tmp_path, monkeypatch):
+    """--root/--manifest with --max-cells requires --cell-calling chi, and works when chi is set."""
+    monkeypatch.setattr(ad.settings, "allow_write_nullable_strings", True)
+
+    # Without --cell-calling chi, --max-cells must fail early before reading data.
+    with pytest.raises(SystemExit, match="--max-cells with --root requires --cell-calling chi"):
+        cli_main(
+            [
+                "denoise",
+                "--root",
+                str(tmp_path / "nonexistent"),
+                "--max-cells",
+                "20",
+                "--output",
+                str(tmp_path / "out.h5ad"),
+            ]
+        )
+    with pytest.raises(SystemExit, match="--max-cells with --manifest requires --cell-calling chi"):
+        cli_main(
+            [
+                "denoise",
+                "--manifest",
+                str(tmp_path / "nonexistent.tsv"),
+                "--max-cells",
+                "20",
+                "--output",
+                str(tmp_path / "out.h5ad"),
+            ]
+        )
+
+    # With --cell-calling chi, --root --max-cells N must succeed.
+    root = tmp_path / "samples"
+    for name, seed in (("s1", 91), ("s2", 92)):
+        sample_dir = root / name / "outs"
+        raw_dir = sample_dir / "raw_feature_bc_matrix"
+        filt_dir = sample_dir / "filtered_feature_bc_matrix"
+        a = _make_multitype_adata(
+            n_types=2, n_per_type=20, n_empty=40, n_genes=60, seed=seed, ambient_range=(30, 60)
+        )
+        write_10x_mtx(a, raw_dir)
+        write_10x_mtx(a[a.obs[DROPLET_KEY] == "cell"].copy(), filt_dir)
+
+    out_path = tmp_path / "root_chi_max.h5ad"
+    rc = cli_main(
+        [
+            "denoise",
+            "--root",
+            str(root),
+            "--cell-calling",
+            "chi",
+            "--max-cells",
+            "25",
+            "--empty-umi-max",
+            "100",
+            "--output",
+            str(out_path),
+        ]
+    )
+    assert rc == 0
+    assert out_path.exists()
+    out = ad.read_h5ad(out_path)
+    assert out.uns["ambidose"]["completed"] is True
+    for s in ("s1", "s2"):
+        n_cells_s = int(
+            ((out.obs["sample"].astype(str) == s) & (out.obs[DROPLET_KEY] == "cell")).sum()
+        )
+        assert 1 <= n_cells_s <= 25
 
 
 def test_scfair_missing_emits_warning(monkeypatch):

@@ -546,7 +546,7 @@ def _type_gene_stats(
         stats[t] = (
             idx_all,
             idx_clean,
-            np.asarray(x[idx_clean].mean(axis=0)).ravel(),
+            (np.asarray(x[idx_clean].sum(axis=0)).ravel() / idx_clean.size),
             float(n[idx_clean].mean()),
         )
     return stats

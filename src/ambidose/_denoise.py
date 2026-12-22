@@ -517,8 +517,8 @@ def _rollback_unfinished_denoise(fn):
         was_completed = isinstance(stored0, dict) and (
             stored0.get("core_completed") is True or stored0.get("completed") is True
         )
-        obs_cols = set(adata.obs.columns)
-        var_cols = set(adata.var.columns)
+        obs_copy = adata.obs.copy()
+        var_copy = adata.var.copy()
         layer_keys = set(adata.layers.keys())
         had_uns_ambidose = "ambidose" in adata.uns
         prev_uns_ambidose = copy.deepcopy(adata.uns["ambidose"]) if had_uns_ambidose else None
@@ -532,12 +532,8 @@ def _rollback_unfinished_denoise(fn):
                     stored1.get("core_completed") is True or stored1.get("completed") is True
                 )
                 if not committed:
-                    for col in list(adata.obs.columns):
-                        if col not in obs_cols:
-                            del adata.obs[col]
-                    for col in list(adata.var.columns):
-                        if col not in var_cols:
-                            del adata.var[col]
+                    adata.obs = obs_copy
+                    adata.var = var_copy
                     for key in list(adata.layers.keys()):
                         if key not in layer_keys:
                             del adata.layers[key]
@@ -669,6 +665,7 @@ def denoise(
             cell_barcodes is None
             and expect_cells is None
             and calling_method not in ("diem", "emptydrops")
+            and droplet_key not in adata.obs
             and empty_umi_max is not None
         ):
             raise ValueError(

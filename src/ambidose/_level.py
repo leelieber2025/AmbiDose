@@ -74,7 +74,7 @@ def _type_readings(x, n, chi, in_sample, types):
             "idx": idx,
             "n_cells": idx.size,
             "n_bar": float(n[idx].mean()),
-            "mean": np.asarray(x[idx].mean(axis=0)).ravel(),
+            "mean": (np.asarray(x[idx].sum(axis=0)).ravel() / idx.size),
         }
     out: dict[object, tuple] = {}
     if len(stats) < LEVEL_MIN_REFERENCES + 1:

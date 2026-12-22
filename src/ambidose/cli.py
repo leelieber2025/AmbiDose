@@ -356,6 +356,11 @@ def _denoise_root(args: argparse.Namespace):
             f"--cell-calling {calling!r} is only supported for single-sample --input; "
             "multi-sample --root uses per-library Cell Ranger filtered barcodes (with optional --cell-calling chi)"
         )
+    if args.max_cells is not None and calling != "chi":
+        raise SystemExit(
+            "--max-cells with --root requires --cell-calling chi; "
+            "omit --max-cells to keep per-library filtered barcodes as-is"
+        )
     sample_key = args.sample_key or "sample"
     found = find_10x_mtx_samples(args.root)
     if not found:
@@ -434,6 +439,11 @@ def _denoise_manifest(args: argparse.Namespace):
         raise SystemExit(
             f"--cell-calling {calling!r} is only supported for single-sample --input; "
             "multi-sample --manifest uses per-library whitelists (with optional --cell-calling chi)"
+        )
+    if args.max_cells is not None and calling != "chi":
+        raise SystemExit(
+            "--max-cells with --manifest requires --cell-calling chi; "
+            "omit --max-cells to keep per-library whitelists as-is"
         )
     sample_key = args.sample_key or "sample"
     rows = read_manifest(args.manifest)

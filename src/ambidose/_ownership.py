@@ -480,7 +480,7 @@ def _type_means(x, types: np.ndarray) -> dict[str, np.ndarray]:
         idx_t = np.flatnonzero(types == t)
         if idx_t.size < MIN_TYPE_CELLS:
             continue
-        means[t] = np.asarray(x[idx_t].mean(axis=0)).ravel()
+        means[t] = np.asarray(x[idx_t].sum(axis=0)).ravel() / idx_t.size
     return means
 
 
@@ -489,7 +489,7 @@ def _type_sd(x, idx: np.ndarray, mean: np.ndarray) -> np.ndarray:
     nt = idx.size
     sq = x[idx].astype(np.float64, copy=True)
     sq.data **= 2
-    m2 = np.asarray(sq.mean(axis=0)).ravel()
+    m2 = np.asarray(sq.sum(axis=0)).ravel() / sq.shape[0]
     var = np.maximum(m2 - mean**2, 0.0) * (nt / max(nt - 1, 1))
     return np.sqrt(var)
 
@@ -785,7 +785,7 @@ def _type_masks(
     ``exclude``. ``ceiling_gate``, when set, further restricts the
     ceiling/collision exception.
     """
-    mean = np.asarray(x[idx].mean(axis=0)).ravel()
+    mean = np.asarray(x[idx].sum(axis=0)).ravel() / idx.size
     expected = float(n[idx].mean()) * chi
     dominant_exclusion_applied = exclude is not None
     if empirical_margin and not dominant_exclusion_applied:
