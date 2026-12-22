@@ -292,74 +292,86 @@ def test_invariance_to_cell_order_permutation_large_scale():
     )
 
 
-def test_cli_root_and_manifest_max_cells_with_and_without_chi(tmp_path, monkeypatch):
+def test_cli_root_and_manifest_max_cells_with_and_without_chi(tmp_path):
     """--root/--manifest with --max-cells requires --cell-calling chi, and works when chi is set."""
-    if hasattr(ad.settings, "allow_write_nullable_strings"):
-        monkeypatch.setattr(ad.settings, "allow_write_nullable_strings", True)
+    has_nullable_setting = hasattr(ad.settings, "allow_write_nullable_strings")
+    prev_nullable = ad.settings.allow_write_nullable_strings if has_nullable_setting else None
+    if has_nullable_setting:
+        ad.settings.allow_write_nullable_strings = True
+    try:
+        # Without --cell-calling chi, --max-cells must fail early before reading data.
+        with pytest.raises(SystemExit, match="--max-cells with --root requires --cell-calling chi"):
+            cli_main(
+                [
+                    "denoise",
+                    "--root",
+                    str(tmp_path / "nonexistent"),
+                    "--max-cells",
+                    "20",
+                    "--output",
+                    str(tmp_path / "out.h5ad"),
+                ]
+            )
+        with pytest.raises(
+            SystemExit, match="--max-cells with --manifest requires --cell-calling chi"
+        ):
+            cli_main(
+                [
+                    "denoise",
+                    "--manifest",
+                    str(tmp_path / "nonexistent.tsv"),
+                    "--max-cells",
+                    "20",
+                    "--output",
+                    str(tmp_path / "out.h5ad"),
+                ]
+            )
 
-    # Without --cell-calling chi, --max-cells must fail early before reading data.
-    with pytest.raises(SystemExit, match="--max-cells with --root requires --cell-calling chi"):
-        cli_main(
+        # With --cell-calling chi, --root --max-cells N must succeed.
+        root = tmp_path / "samples"
+        for name, seed in (("s1", 91), ("s2", 92)):
+            sample_dir = root / name / "outs"
+            raw_dir = sample_dir / "raw_feature_bc_matrix"
+            filt_dir = sample_dir / "filtered_feature_bc_matrix"
+            a = _make_multitype_adata(
+                n_types=2,
+                n_per_type=20,
+                n_empty=40,
+                n_genes=60,
+                seed=seed,
+                ambient_range=(30, 60),
+            )
+            write_10x_mtx(a, raw_dir)
+            write_10x_mtx(a[a.obs[DROPLET_KEY] == "cell"].copy(), filt_dir)
+
+        out_path = tmp_path / "root_chi_max.h5ad"
+        rc = cli_main(
             [
                 "denoise",
                 "--root",
-                str(tmp_path / "nonexistent"),
+                str(root),
+                "--cell-calling",
+                "chi",
                 "--max-cells",
-                "20",
+                "25",
+                "--empty-umi-max",
+                "100",
                 "--output",
-                str(tmp_path / "out.h5ad"),
+                str(out_path),
             ]
         )
-    with pytest.raises(SystemExit, match="--max-cells with --manifest requires --cell-calling chi"):
-        cli_main(
-            [
-                "denoise",
-                "--manifest",
-                str(tmp_path / "nonexistent.tsv"),
-                "--max-cells",
-                "20",
-                "--output",
-                str(tmp_path / "out.h5ad"),
-            ]
-        )
-
-    # With --cell-calling chi, --root --max-cells N must succeed.
-    root = tmp_path / "samples"
-    for name, seed in (("s1", 91), ("s2", 92)):
-        sample_dir = root / name / "outs"
-        raw_dir = sample_dir / "raw_feature_bc_matrix"
-        filt_dir = sample_dir / "filtered_feature_bc_matrix"
-        a = _make_multitype_adata(
-            n_types=2, n_per_type=20, n_empty=40, n_genes=60, seed=seed, ambient_range=(30, 60)
-        )
-        write_10x_mtx(a, raw_dir)
-        write_10x_mtx(a[a.obs[DROPLET_KEY] == "cell"].copy(), filt_dir)
-
-    out_path = tmp_path / "root_chi_max.h5ad"
-    rc = cli_main(
-        [
-            "denoise",
-            "--root",
-            str(root),
-            "--cell-calling",
-            "chi",
-            "--max-cells",
-            "25",
-            "--empty-umi-max",
-            "100",
-            "--output",
-            str(out_path),
-        ]
-    )
-    assert rc == 0
-    assert out_path.exists()
-    out = ad.read_h5ad(out_path)
-    assert out.uns["ambidose"]["completed"] is True
-    for s in ("s1", "s2"):
-        n_cells_s = int(
-            ((out.obs["sample"].astype(str) == s) & (out.obs[DROPLET_KEY] == "cell")).sum()
-        )
-        assert 1 <= n_cells_s <= 25
+        assert rc == 0
+        assert out_path.exists()
+        out = ad.read_h5ad(out_path)
+        assert bool(out.uns["ambidose"]["completed"]) is True
+        for s in ("s1", "s2"):
+            n_cells_s = int(
+                ((out.obs["sample"].astype(str) == s) & (out.obs[DROPLET_KEY] == "cell")).sum()
+            )
+            assert 1 <= n_cells_s <= 25
+    finally:
+        if has_nullable_setting:
+            ad.settings.allow_write_nullable_strings = prev_nullable
 
 
 def test_scfair_missing_emits_warning(monkeypatch):
