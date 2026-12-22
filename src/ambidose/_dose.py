@@ -25,6 +25,7 @@ from ._shared import (
     _reject_view,
     _require_raw_integer_counts,
     _resolve_cell_mask,
+    _resolve_empty_mask,
     _sample_names,
     _sample_storage_id,
     _validate_chi_frame,
@@ -465,13 +466,14 @@ def _dose_quantile_from_chi(
     n = np.asarray(x.sum(axis=1)).ravel().astype(np.float64)
     adata.obs["n_umi"] = n
     is_cell = _resolve_cell_mask(adata, droplet_key, cell_label)
+    is_empty = _resolve_empty_mask(adata, droplet_key)
     rho = np.zeros(adata.n_obs, dtype=np.float64)
     samples = _sample_names(adata, sample_key)
     if samples is not None:
         for s in pd.unique(samples):
             chi = _chi_for_obs(adata, sample_key=sample_key, sample_name=s)
             idx = np.flatnonzero(is_cell & (samples == s))
-            empty_idx = np.flatnonzero(~is_cell & (samples == s))
+            empty_idx = np.flatnonzero(is_empty & (samples == s))
             rho[idx], _ = _rho_from_chi(
                 x,
                 n,
@@ -486,7 +488,7 @@ def _dose_quantile_from_chi(
     else:
         chi = _chi_vector(adata)
         idx = np.flatnonzero(is_cell)
-        empty_idx = np.flatnonzero(~is_cell)
+        empty_idx = np.flatnonzero(is_empty)
         rho[idx], _ = _rho_from_chi(
             x,
             n,
@@ -747,11 +749,14 @@ def estimate_dose(
     for s in groups:
         chi = chi_global if s is None else chi_frame.loc[s].to_numpy(dtype=np.float64)
         in_s = is_cell & (sample_of == s)
-        sample_types = [t for t in pd.unique(types[in_s]) if t not in EMPTY_TYPES]
+        sample_types = sorted(
+            (t for t in pd.unique(types[in_s]) if t not in EMPTY_TYPES),
+            key=str,
+        )
         # One type: U is "genes this library doesn't express," which is soup
         # plus noise. The type mean already contains the contamination, so the
         # type-aware floor goes to ρ≈1. Same estimator as type_key=None.
-        empty_idx = np.flatnonzero((sample_of == s) & ~is_cell)
+        empty_idx = np.flatnonzero((sample_of == s) & _resolve_empty_mask(adata, droplet_key))
         if len(sample_types) < 2:
             idx = np.flatnonzero(in_s)
             if idx.size:

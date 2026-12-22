@@ -188,10 +188,12 @@ def cluster_cells(
     _reject_view(adata, "cluster_cells")
     if droplet_key in adata.obs:
         mask = adata.obs[droplet_key].astype(str).to_numpy() == cell_label
-        ad = adata[mask].copy()
     else:
-        ad = adata.copy()
         mask = np.ones(adata.n_obs, dtype=bool)
+    cell_idx = np.flatnonzero(mask)
+    if cell_idx.size > 1:
+        cell_idx = cell_idx[np.argsort(adata.obs_names.astype(str).to_numpy()[cell_idx], kind="stable")]
+    ad = adata[cell_idx].copy()
     if layer is not None:
         ad.X = ad.layers[layer]
     if ad.n_vars < 3 or ad.n_obs < 3:
@@ -244,7 +246,7 @@ def cluster_cells(
     sc.pp.neighbors(ad_hvg, n_neighbors=min(15, ad_hvg.n_obs - 1))
     sc.tl.leiden(ad_hvg, resolution=resolution, flavor="igraph", n_iterations=2, random_state=0)
     labels = np.full(adata.n_obs, None, dtype=object)
-    labels[np.flatnonzero(mask)] = ad_hvg.obs["leiden"].astype(str).to_numpy()
+    labels[cell_idx] = ad_hvg.obs["leiden"].astype(str).to_numpy()
     adata.obs[key_added] = labels
     return adata
 

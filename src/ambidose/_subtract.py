@@ -61,6 +61,7 @@ from ._shared import (
     _reject_view,
     _require_raw_integer_counts,
     _resolve_cell_mask,
+    _resolve_empty_mask,
     _sample_names,
     _sample_storage_id,
     _validate_output_layer,
@@ -180,6 +181,7 @@ def subtract(
             droplet_key = stored_run["droplet_key"]
     samples = _sample_names(adata, sample_key)
     is_cell = _resolve_cell_mask(adata, droplet_key, cell_label)
+    is_empty = _resolve_empty_mask(adata, droplet_key)
     if (d_v[~is_cell] > 0).any():
         raise ValueError("positive dose found on non-cell droplets")
     use_sample = samples is not None
@@ -273,14 +275,14 @@ def subtract(
             )
 
             in_s = sample_of == s
-            empty_idx_s = np.flatnonzero(in_s & ~is_cell)
+            empty_idx_s = np.flatnonzero(in_s & is_empty)
             if empty_idx_s.size:
                 lam_e = float(n[empty_idx_s].mean())
                 knee_e = _empty_cloud_knee_umi(n, empty_idx_s)
             else:
                 lam_e, knee_e = _stored_empty_stats(adata, s)
             types_s_all = np.where(in_s, types, EMPTY_TYPE)
-            type_names_s = list(pd.unique(types[in_s]))
+            type_names_s = sorted(pd.unique(types[in_s]), key=str)
             type_indices_s = {t: np.flatnonzero(in_s & (types == t)) for t in type_names_s}
             doublet_scores = None
             if doublet_exclude_q is not None and "ambidose_doublet_score" in adata.obs.columns:

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import functools
 from pathlib import Path
 
 import numpy as np
@@ -227,7 +228,7 @@ def _write_rho_trust(
         "predicted_removed_umi": pred_total,
         "actual_removed_umi": removed_total,
         "sample_dose_unspent": sample_unspent,
-        "level_check": level_table,
+        "level_check": {f"level_{i:06d}": row for i, row in enumerate(level_table)},
         "note": (
             "QC flags apply to quantitative interpretation of ambidose_rho, "
             "not to cell filtering. d_c caps rank-1 removal and soupOnly "
@@ -505,6 +506,53 @@ def _denoise_onto_filtered(adata: AnnData, raw: str | Path | AnnData, **kwargs) 
     return out
 
 
+def _rollback_unfinished_denoise(fn):
+    """Restore AnnData metadata/columns added by denoise() if it fails mid-run."""
+
+    @functools.wraps(fn)
+    def wrapper(adata: AnnData, *args, **kwargs):
+        if adata.is_view:
+            return fn(adata, *args, **kwargs)
+        stored0 = adata.uns.get("ambidose", {})
+        was_completed = isinstance(stored0, dict) and (
+            stored0.get("core_completed") is True or stored0.get("completed") is True
+        )
+        obs_cols = set(adata.obs.columns)
+        var_cols = set(adata.var.columns)
+        layer_keys = set(adata.layers.keys())
+        had_uns_ambidose = "ambidose" in adata.uns
+        prev_uns_ambidose = copy.deepcopy(adata.uns["ambidose"]) if had_uns_ambidose else None
+        had_uns_chi = CHI_KEY in adata.uns
+        try:
+            return fn(adata, *args, **kwargs)
+        except BaseException:
+            if not was_completed:
+                stored1 = adata.uns.get("ambidose", {})
+                committed = isinstance(stored1, dict) and (
+                    stored1.get("core_completed") is True or stored1.get("completed") is True
+                )
+                if not committed:
+                    for col in list(adata.obs.columns):
+                        if col not in obs_cols:
+                            del adata.obs[col]
+                    for col in list(adata.var.columns):
+                        if col not in var_cols:
+                            del adata.var[col]
+                    for key in list(adata.layers.keys()):
+                        if key not in layer_keys:
+                            del adata.layers[key]
+                    if not had_uns_chi and CHI_KEY in adata.uns:
+                        del adata.uns[CHI_KEY]
+                    if had_uns_ambidose:
+                        adata.uns["ambidose"] = prev_uns_ambidose
+                    elif "ambidose" in adata.uns:
+                        del adata.uns["ambidose"]
+            raise
+
+    return wrapper
+
+
+@_rollback_unfinished_denoise
 def denoise(
     adata: AnnData,
     *,
@@ -603,6 +651,32 @@ def denoise(
         calling_method = str(cell_calling).strip().lower()
         if calling_method not in ("ordmag", "force"):
             raise ValueError(f"expect_cells is not used by cell_calling={calling_method!r}")
+    if max_cells is not None:
+        if max_cells < 1:
+            raise ValueError("max_cells must be at least 1")
+        calling_method = None if cell_calling is None else str(cell_calling).strip().lower()
+        if cell_barcodes is not None and (
+            calling_method is None or calling_method in ("off", "none", "external")
+        ):
+            raise ValueError(
+                _need(
+                    "max_cells is not used when cell_barcodes is used directly.",
+                    "Omit max_cells to keep the filtered barcode list as-is, "
+                    "or pass cell_calling='chi' to trim it with max_cells.",
+                )
+            )
+        if (
+            cell_barcodes is None
+            and expect_cells is None
+            and calling_method not in ("diem", "emptydrops")
+            and empty_umi_max is not None
+        ):
+            raise ValueError(
+                _need(
+                    "max_cells is not used with empty_umi_max cutoff alone.",
+                    "Pass cell_calling='diem', 'emptydrops', or expect_cells= to use max_cells.",
+                )
+            )
     if layer_out in adata.layers:
         raise ValueError(
             f"layer_out={layer_out!r} already exists in adata.layers; "
@@ -909,7 +983,7 @@ def denoise(
         layer_out=layer_out,
         type_key=resolved,
         sample_key=sk,
-        layer=layer,
+        layer="raw_counts",
     )
     removal = adata.uns.get("ambidose", {}).get("removal", {})
     execution_percentiles = removal.get("execution_ratio_percentiles", {})

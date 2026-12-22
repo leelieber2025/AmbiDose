@@ -323,7 +323,7 @@ def _available_ram_bytes() -> int | None:
                         break
             if vm is not None:
                 remaining.append(max(0, int(soft) - vm))
-    except (OSError, ValueError):
+    except (ImportError, OSError, ValueError):
         pass
     if not remaining:
         return None
@@ -533,6 +533,17 @@ def _resolve_cell_mask(adata: AnnData, droplet_key: str | None, cell_label: str)
     if droplet_key not in adata.obs.columns:
         raise KeyError(f"droplet_key={droplet_key!r} not in adata.obs")
     return adata.obs[droplet_key].astype(str).to_numpy() == cell_label
+
+
+def _resolve_empty_mask(
+    adata: AnnData, droplet_key: str | None, empty_label: str = "empty"
+) -> np.ndarray:
+    """Resolve empty droplets explicitly; None means no empty droplets."""
+    if droplet_key is None:
+        return np.zeros(adata.n_obs, dtype=bool)
+    if droplet_key not in adata.obs.columns:
+        raise KeyError(f"droplet_key={droplet_key!r} not in adata.obs")
+    return adata.obs[droplet_key].astype(str).to_numpy() == empty_label
 
 
 def _sample_names(adata: AnnData, sample_key: str | None) -> np.ndarray | None:

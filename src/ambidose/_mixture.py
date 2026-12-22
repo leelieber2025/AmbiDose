@@ -24,6 +24,7 @@ from ._shared import (
     _reject_view,
     _require_raw_integer_counts,
     _resolve_cell_mask,
+    _resolve_empty_mask,
     _sample_names,
     _validated_type_values,
     indices_excluding_high_doublet,
@@ -60,28 +61,49 @@ def _split_labels(x_type) -> np.ndarray | None:
     return lab if pd.Series(lab).nunique() > 1 else None
 
 
-def _subgroup_rho(x, n, idx, ambient, *, max_iter, convergence, initial_rho, pseudocount):
+def _subgroup_rho(
+    x,
+    n,
+    idx,
+    ambient,
+    *,
+    max_iter,
+    convergence,
+    initial_rho,
+    pseudocount,
+    cell_keys: np.ndarray | None = None,
+):
     """Rho of one type with one native profile per Leiden sub-group (ambient locked).
 
     Returns ``None`` when the type has no sub-groups.
     """
-    groups = _split_labels(x[idx])
+    if cell_keys is not None and idx.size > 1:
+        order = np.argsort(cell_keys[idx], kind="stable")
+        idx_ord = idx[order]
+    else:
+        order = None
+        idx_ord = idx
+    groups = _split_labels(x[idx_ord])
     if groups is None:
         return None
-    fine_rho = np.zeros(idx.size, dtype=np.float64)
-    for g in pd.unique(groups):
+    fine_rho_ord = np.zeros(idx_ord.size, dtype=np.float64)
+    for g in sorted(pd.unique(groups), key=str):
         sel = np.flatnonzero(groups == g)
-        fine_rho[sel] = _two_component_mixture_em(
-            coo=x[idx[sel]].tocoo(),
-            n_cells=n[idx[sel]],
+        fine_rho_ord[sel] = _two_component_mixture_em(
+            coo=x[idx_ord[sel]].tocoo(),
+            n_cells=n[idx_ord[sel]],
             n_vars=x.shape[1],
-            native=_simplex(np.asarray(x[idx[sel]].sum(axis=0)).ravel(), pseudocount),
+            native=_simplex(np.asarray(x[idx_ord[sel]].sum(axis=0)).ravel(), pseudocount),
             ambient=ambient,
             max_iter=max_iter,
             convergence=convergence,
             initial_rho=initial_rho,
             pseudocount=pseudocount,
         )[0]
+    if order is None:
+        return fine_rho_ord
+    fine_rho = np.empty_like(fine_rho_ord)
+    fine_rho[order] = fine_rho_ord
     return fine_rho
 
 
@@ -228,7 +250,10 @@ def _type_residual_score(
         if chi is None:
             continue
         in_sample = is_cell & (sample_of == sample)
-        sample_types = [t for t in pd.unique(types[in_sample]) if t not in EMPTY_TYPES]
+        sample_types = sorted(
+            (t for t in pd.unique(types[in_sample]) if t not in EMPTY_TYPES),
+            key=str,
+        )
         if len(sample_types) < 2:
             continue
         type_sums = {
@@ -324,6 +349,7 @@ def estimate_dose_mixture(
     n = np.asarray(x.sum(axis=1)).ravel().astype(np.float64)
     nnz_per_cell = np.diff(x.indptr)
     is_cell = _resolve_cell_mask(adata, droplet_key, cell_label)
+    is_empty = _resolve_empty_mask(adata, droplet_key)
     types = _validated_type_values(adata, type_key).to_numpy()
     samples = _sample_names(adata, sample_key)
     groups = [None] if samples is None else list(pd.unique(samples))
@@ -349,7 +375,10 @@ def estimate_dose_mixture(
                 adata, sample_key=sample_key if sample is not None else None, sample_name=sample
             )
         in_sample = is_cell & (sample_of == sample)
-        sample_types = [t for t in pd.unique(types[in_sample]) if t not in EMPTY_TYPES]
+        sample_types = sorted(
+            (t for t in pd.unique(types[in_sample]) if t not in EMPTY_TYPES),
+            key=str,
+        )
         type_sums = _type_sums_for_mean(
             x, in_sample, types, sample_types, doublet_scores, doublet_exclude_q
         )
@@ -379,7 +408,7 @@ def estimate_dose_mixture(
                 min_chi=fallback_min_chi,
                 quantile=fallback_quantile,
                 min_valid=fallback_min_valid,
-                empty_idx=np.flatnonzero((sample_of == sample) & ~is_cell),
+                empty_idx=np.flatnonzero((sample_of == sample) & is_empty),
             )
             rho[idx] = rho_q
             rho_empty[idx] = rho_q
@@ -461,6 +490,7 @@ def estimate_dose_mixture(
                     convergence=convergence,
                     initial_rho=initial_rho,
                     pseudocount=pseudocount,
+                    cell_keys=adata.obs_names.astype(str).to_numpy(),
                 )
                 fine_level = float((fine_rho * n[idx]).sum() / umi) if fine_rho is not None else 0.0
                 if fine_rho is None or fine_level <= 0:

@@ -4,6 +4,19 @@ All notable changes to this project are documented in this file.
 
 ## [Unreleased]
 
+## [0.6.1] - 2026-12-21
+
+### Fixed
+
+- `uns["ambidose"]["trust"]["level_check"]` is stored as a dict of dicts (`level_000000`, ...) instead of a list of dicts so `adata.write_h5ad()` succeeds when 5+ types with >=60 cells each are present.
+- Empty-droplet masks in `_subtract.py`, `_dose.py`, and `_mixture.py` now select only droplets labeled `"empty"` (`_resolve_empty_mask`) rather than all non-cell droplets (`~is_cell`), preventing `"other"` and 0-UMI droplets from distorting subtraction and quantile calibration.
+- `denoise()` computes `cross_type_level_check` (`level_risk`) on `layer="raw_counts"` instead of the already-denoised `adata.X`, matching `denoise(layer=...)`.
+- `_available_ram_bytes()` catches `ImportError` when stdlib `resource` is unavailable (e.g. on Windows).
+- `denoise()` now raises a clear `ValueError` instead of silently ignoring `max_cells` when using a direct `cell_barcodes` whitelist (or `empty_umi_max` cutoff alone).
+- `denoise()` rolls back newly added droplet/chi/metadata columns if an exception occurs before core denoising completes, allowing callers to rerun cleanly with corrected arguments.
+- Canonicalized cell and type ordering in coarse Leiden typing (`_typing.py`, `baselines.py`), mixture subgroup splitting (`_mixture.py`), dose estimation (`_dose.py`), and subtraction (`_subtract.py`) so results are invariant to row permutation.
+- Emit a `UserWarning` when optional `scfair` is not installed and coarse typing falls back to fixed Leiden resolution `0.35`.
+
 ## [0.6.0] - 2026-12-01
 
 ### Fixed

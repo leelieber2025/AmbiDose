@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import warnings
+
 import numpy as np
 import pandas as pd
 from anndata import AnnData
@@ -75,6 +77,15 @@ def _embed_coarse_hvg(sub: AnnData, *, typing_fast: bool) -> AnnData:
     return sub_hvg
 
 
+def _ordered_cell_indices(adata: AnnData, mask: np.ndarray) -> np.ndarray:
+    """Return cell indices in a canonical obs_name order for order-invariant clustering."""
+    idx = np.flatnonzero(mask)
+    if idx.size <= 1:
+        return idx
+    keys = adata.obs_names.astype(str).to_numpy()[idx]
+    return idx[np.argsort(keys, kind="stable")]
+
+
 def _resolve_coarse_resolution(
     adata: AnnData,
     *,
@@ -91,10 +102,11 @@ def _resolve_coarse_resolution(
         return (resolution, prepared) if return_prepared else resolution
 
     mask = adata.obs[droplet_key].astype(str).to_numpy() == cell_label
-    if int(mask.sum()) < 50:
+    cell_idx = _ordered_cell_indices(adata, mask)
+    if cell_idx.size < 50:
         return done(fallback)
     try:
-        sub = adata[mask].copy()
+        sub = adata[cell_idx].copy()
         if layer is not None:
             sub.X = sub.layers[layer]
         n_pops_from = sub.n_obs
@@ -122,6 +134,14 @@ def _resolve_coarse_resolution(
     import importlib.util
 
     if importlib.util.find_spec("scfair") is None:
+        warnings.warn(
+            "ambidose: optional package 'scfair' is not installed; using fixed "
+            f"Leiden resolution {fallback:.2f} for coarse typing (higher resolution "
+            "can increase over-removal on simple tissues). Install scfair for "
+            "automatic resolution selection.",
+            UserWarning,
+            stacklevel=2,
+        )
         _record_cluster_diag(adata, scfair_fallback=True, scfair_error="scfair not installed")
         return done(fallback, prepared)
     n_pops = None
@@ -184,8 +204,9 @@ def _annotate_coarse_types_single(
             prepared, resolution=resolution, flavor="igraph", n_iterations=2, random_state=0
         )
         is_cell_mask = adata.obs[droplet_key].astype(str).to_numpy() == cell_label
+        cell_idx = _ordered_cell_indices(adata, is_cell_mask)
         cluster_labels = np.full(adata.n_obs, None, dtype=object)
-        cluster_labels[np.flatnonzero(is_cell_mask)] = prepared.obs["leiden"].astype(str).to_numpy()
+        cluster_labels[cell_idx] = prepared.obs["leiden"].astype(str).to_numpy()
         adata.obs[CLUSTER_KEY] = cluster_labels
     else:
         cluster_cells(
@@ -279,7 +300,7 @@ def _annotate_coarse_types(
             typing_fast=typing_fast,
         )
     samples = _validated_sample_values(adata, sample_key).astype(str).to_numpy()
-    unique_samples = list(pd.unique(samples))
+    unique_samples = sorted(pd.unique(samples), key=str)
     if len(unique_samples) == 1:
         return _annotate_coarse_types_single(
             adata,
@@ -304,7 +325,7 @@ def _annotate_coarse_types(
         sub_cells = sub.obs[droplet_key].astype(str).to_numpy() == cell_label
         local = sub.obs[CLUSTER_KEY].astype(str).to_numpy()
         mapped: dict[str, str] = {}
-        for value in pd.unique(local[sub_cells]):
+        for value in sorted(pd.unique(local[sub_cells]), key=str):
             mapped[str(value)] = str(next_label)
             next_label += 1
         global_idx = np.flatnonzero(sample_mask)
