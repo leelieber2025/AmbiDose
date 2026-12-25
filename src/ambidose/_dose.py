@@ -1122,6 +1122,7 @@ def estimate_dose_adaptive(
     min_valid: int = MIN_VALID,
     evidence_mode: str = "exposure",
     doublet_exclude_q: float | None = None,
+    clamp_level_risk: bool = True,
 ) -> np.ndarray:
     """Select fixed dose on agreement and a mixture-based dose on disagreement.
 
@@ -1229,6 +1230,71 @@ def estimate_dose_adaptive(
     executed = executed_rho * n
     adata.obs[DOSE_KEY] = executed
     adata.obs[RHO_KEY] = executed_rho
+    clamped_groups: list[dict] = []
+    if clamp_level_risk and type_key is not None:
+        from ._level import cross_type_level_check
+
+        _risk, level_table = cross_type_level_check(
+            adata,
+            type_key=type_key,
+            droplet_key=droplet_key,
+            cell_label=cell_label,
+            layer=layer,
+            sample_key=sample_key,
+        )
+        flagged_rows = [r for r in level_table if r.get("level_risk")]
+        if flagged_rows:
+            types_arr = _validated_type_values(adata, type_key).to_numpy()
+            for row in flagged_rows:
+                row_sample = row["sample"]
+                row_type = row["type"]
+                reading = float(row["cross_type_reading"])
+                level = float(row["executed_rho"])
+                if not (np.isfinite(reading) and reading > 0 and np.isfinite(level) and level > 0):
+                    continue
+                if samples is None:
+                    mask_g = is_cell & (types_arr.astype(str) == row_type)
+                else:
+                    mask_g = (
+                        is_cell
+                        & (sample_of.astype(str) == row_sample)
+                        & (types_arr.astype(str) == row_type)
+                    )
+                if not mask_g.any():
+                    continue
+                factor = min(reading / level, 1.0)
+                executed_rho[mask_g] = np.clip(executed_rho[mask_g] * factor, 0.0, 1.0)
+                executed[mask_g] = executed_rho[mask_g] * n[mask_g]
+                get_logger().warning(
+                    "ambidose: WARNING: level_risk guardrail clamped type %r%s executed ρ "
+                    "from %.3f to cross-type reading %.3f (%d cells)",
+                    row_type,
+                    f" (sample={row_sample!r})" if row_sample else "",
+                    level,
+                    reading,
+                    int(mask_g.sum()),
+                )
+                clamped_groups.append(
+                    {
+                        "sample": row_sample,
+                        "type": row_type,
+                        "n_cells": int(mask_g.sum()),
+                        "original_rho": level,
+                        "clamped_rho": reading,
+                    }
+                )
+            adata.obs[DOSE_KEY] = executed
+            adata.obs[RHO_KEY] = executed_rho
+            for sample in groups:
+                mask = is_cell & (sample_of == sample)
+                sample_id = _sample_storage_id(None if sample is None else str(sample))
+                if sample_id in selected_samples and mask.any():
+                    selected_samples[sample_id]["d_median"] = float(
+                        np.median(executed_rho[mask] * n[mask])
+                    )
+                    selected_samples[sample_id]["rho_median"] = float(
+                        np.median(executed_rho[mask])
+                    )
     uns = dict(adata.uns.get("ambidose", {}))
     uns["dose"] = {
         "evidence_mode": evidence_mode,
@@ -1236,6 +1302,13 @@ def estimate_dose_adaptive(
         "selected": {"samples": selected_samples},
         "selection": selection_summary,
         "samples": selected_samples,
+        "level_risk_guardrail": {
+            "enabled": bool(clamp_level_risk),
+            "n_clamped_groups": len(clamped_groups),
+            "clamped_groups": {
+                f"group_{i:06d}": rec for i, rec in enumerate(clamped_groups)
+            },
+        },
         "q_scale": {
             "method": "identity",
         },

@@ -435,8 +435,8 @@ def test_estimate_chi_recovers_true_chi():
     adata.obs["ambidose_droplet"] = adata.obs["droplet"]
     chi = estimate_chi(adata, sample_key="sample")
     true = adata.uns["true_chi"]
-    # uns index follows sample unique order in appearance: s0, s1
-    names = list(adata.uns["ambidose_chi"].index)
+    # uns columns follow sample unique order in appearance: s0, s1 (genes x samples)
+    names = list(adata.uns["ambidose_chi"].columns)
     for i, name in enumerate(names):
         s_idx = int(name[1:])
         assert _cosine(chi[i], true[s_idx]) > 0.95

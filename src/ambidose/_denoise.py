@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import copy
 import functools
+import re
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
 from anndata import AnnData
+from scipy import sparse
 
 from ._chi import estimate_chi
 from ._dose import estimate_dose_adaptive
@@ -33,6 +35,7 @@ from ._shared import (
     RHO_TRUST_KEY,
     SAMPLE_KEY_DEFAULT,
     TRUST_CEILING,
+    TRUST_CHI_LOW_EVIDENCE,
     TRUST_LEVEL,
     TRUST_LOW_EVIDENCE,
     TRUST_NOT_CELL,
@@ -42,12 +45,17 @@ from ._shared import (
     TRUST_UNDER_EXECUTION,
     UNDER_EXECUTION_RATIO,
     _as_csr,
+    _build_chi_frame,
+    _check_raw_integer_counts,
+    _chi_empty_umi_threshold,
+    _chi_frame_to_sample_by_gene,
     _configure_scanpy_n_jobs,
     _feature_keys,
     _need,
     _reject_view,
     _require_raw_integer_counts,
     _same_matrix,
+    _sample_storage_id,
     _StageProgress,
     _validate_chi_frame,
     _validate_output_layer,
@@ -59,6 +67,63 @@ from ._shared import (
 )
 from ._subtract import subtract
 from ._typing import _default_type_key, resolve_type_key
+
+_MULTI_LIBRARY_OBS_COLS = frozenset(
+    {
+        "batch",
+        "library",
+        "library_id",
+        "sample",
+        "sample_id",
+        "orig.ident",
+        "donor",
+        "gem_group",
+        "lane",
+    }
+)
+_BARCODE_SUFFIX_RE = re.compile(r"-(\d+)$")
+
+
+def _warn_if_possible_multi_library(adata: AnnData, *, sample_key: str | None) -> list[str]:
+    """Warn when sample_key=None on an object that looks like merged libraries."""
+    if sample_key is not None:
+        return []
+    warnings_found: list[str] = []
+    # Check barcode numeric suffixes (e.g. -1, -2 from cellranger aggr / concat)
+    names = adata.obs_names.astype(str)
+    sample_names_to_scan = names if len(names) <= 50_000 else names[:: max(len(names) // 50_000, 1)]
+    suffixes: set[str] = set()
+    for bc in sample_names_to_scan:
+        m = _BARCODE_SUFFIX_RE.search(bc)
+        if m:
+            suffixes.add(m.group(1))
+            if len(suffixes) >= 2:
+                break
+    if len(suffixes) >= 2:
+        msg = (
+            "multiple numeric barcode suffixes detected (e.g. "
+            + ", ".join(f"-{s}" for s in sorted(suffixes)[:4])
+            + ") with sample_key=None; if multiple libraries were merged, pass sample_key=..."
+        )
+        get_logger().warning("ambidose: WARNING: %s", msg)
+        warnings_found.append(msg)
+    # Check obs columns that typically identify batch/library
+    candidate_cols: list[str] = []
+    for col in adata.obs.columns:
+        if str(col).strip().lower() in _MULTI_LIBRARY_OBS_COLS:
+            try:
+                if int(adata.obs[col].nunique(dropna=True)) > 1:
+                    candidate_cols.append(str(col))
+            except TypeError:
+                pass
+    if candidate_cols:
+        msg = (
+            f"obs contains multi-valued library/batch column(s) {candidate_cols!r} "
+            "with sample_key=None; pass sample_key= to estimate χ and dose per library"
+        )
+        get_logger().warning("ambidose: WARNING: %s", msg)
+        warnings_found.append(msg)
+    return warnings_found
 
 
 def _write_rho_trust(
@@ -142,6 +207,27 @@ def _write_rho_trust(
                 if int(mask.sum()) < MIN_TYPE_CELLS:
                     tiny_type[mask] = True
     structure = one_type | tiny_type
+    chi_low_evidence = np.zeros(n, dtype=bool)
+    stored_empty = dict(adata.uns.get("ambidose", {})).get("empty_umi", {})
+    chi_umi_min = _chi_empty_umi_threshold(adata.n_vars)
+    if sample_key is not None and sample_key in adata.obs.columns:
+        sample_vals_chi = _validated_sample_values(adata, sample_key).to_numpy()
+        for s in pd.unique(sample_vals_chi[is_cell]):
+            rec = stored_empty.get(_sample_storage_id(str(s)))
+            if isinstance(rec, dict):
+                tot = rec.get("total_umi")
+                if tot is None and rec.get("lam_e") is not None and rec.get("n_empty") is not None:
+                    tot = float(rec["lam_e"]) * float(rec["n_empty"])
+                if tot is not None and float(tot) < chi_umi_min:
+                    chi_low_evidence[is_cell & (sample_vals_chi == s)] = True
+    else:
+        rec = stored_empty.get(_sample_storage_id(None))
+        if isinstance(rec, dict):
+            tot = rec.get("total_umi")
+            if tot is None and rec.get("lam_e") is not None and rec.get("n_empty") is not None:
+                tot = float(rec["lam_e"]) * float(rec["n_empty"])
+            if tot is not None and float(tot) < chi_umi_min:
+                chi_low_evidence[is_cell] = True
     level_risk = np.zeros(n, dtype=bool)
     level_table: list[dict] = []
     if type_key is not None:
@@ -187,9 +273,11 @@ def _write_rho_trust(
     adata.obs["ambidose_trust_over_removal"] = over_removal
     adata.obs["ambidose_trust_ceiling"] = is_cell & ceiling
     adata.obs["ambidose_trust_low_evidence"] = is_cell & low
+    adata.obs["ambidose_trust_chi_low_evidence"] = is_cell & chi_low_evidence
     adata.obs["ambidose_trust_type_structure"] = is_cell & structure
     adata.obs["ambidose_trust_level_risk"] = is_cell & level_risk
     labels[is_cell] = TRUST_OK
+    labels[is_cell & chi_low_evidence] = TRUST_CHI_LOW_EVIDENCE
     labels[is_cell & level_risk] = TRUST_LEVEL
     labels[is_cell & structure] = TRUST_TYPE
     labels[is_cell & low] = TRUST_LOW_EVIDENCE
@@ -200,6 +288,7 @@ def _write_rho_trust(
         labels,
         categories=[
             TRUST_OK,
+            TRUST_CHI_LOW_EVIDENCE,
             TRUST_LOW_EVIDENCE,
             TRUST_CEILING,
             TRUST_TYPE,
@@ -212,6 +301,7 @@ def _write_rho_trust(
     cell_labels = labels[is_cell]
     counts = {
         TRUST_OK: int((cell_labels == TRUST_OK).sum()),
+        TRUST_CHI_LOW_EVIDENCE: int((cell_labels == TRUST_CHI_LOW_EVIDENCE).sum()),
         TRUST_LOW_EVIDENCE: int((cell_labels == TRUST_LOW_EVIDENCE).sum()),
         TRUST_CEILING: int((cell_labels == TRUST_CEILING).sum()),
         TRUST_TYPE: int((cell_labels == TRUST_TYPE).sum()),
@@ -219,15 +309,26 @@ def _write_rho_trust(
         TRUST_UNDER_EXECUTION: int((cell_labels == TRUST_UNDER_EXECUTION).sum()),
         TRUST_OVER_REMOVAL: int((cell_labels == TRUST_OVER_REMOVAL).sum()),
     }
+    n_cells_int = int(is_cell.sum())
+    input_warnings = list(adata.uns.get("ambidose", {}).get("input_warnings", []))
+    verdict, verdict_reasons, verdict_next_steps = _compute_verdict(
+        counts,
+        n_cell=n_cells_int,
+        sample_unspent=sample_unspent,
+        input_warnings=input_warnings,
+    )
     uns = dict(adata.uns.get("ambidose", {}))
     uns["droplet_key"] = droplet_key
     uns["layer_out"] = layer_out
     uns["trust"] = {
-        "n_cells": int(is_cell.sum()),
+        "n_cells": n_cells_int,
         "counts": counts,
         "predicted_removed_umi": pred_total,
         "actual_removed_umi": removed_total,
         "sample_dose_unspent": sample_unspent,
+        "verdict": verdict,
+        "verdict_reasons": verdict_reasons,
+        "verdict_next_steps": verdict_next_steps,
         "level_check": {f"level_{i:06d}": row for i, row in enumerate(level_table)},
         "note": (
             "QC flags apply to quantitative interpretation of ambidose_rho, "
@@ -239,6 +340,90 @@ def _write_rho_trust(
     }
     adata.uns["ambidose"] = uns
     return counts
+
+
+def _compute_verdict(
+    counts: dict,
+    *,
+    n_cell: int,
+    sample_unspent: bool,
+    input_warnings: list[str],
+) -> tuple[str, list[str], list[str]]:
+    """Return ``(verdict, reasons, next_steps)`` where verdict is PASS, WARN, or FAIL."""
+    reasons: list[str] = []
+    next_steps: list[str] = []
+    if n_cell == 0:
+        return (
+            "FAIL",
+            ["no cells were called or denoised"],
+            ["verify cell_barcodes / cell_calling settings and raw input matrix"],
+        )
+    n_ok = counts.get(TRUST_OK, 0)
+    n_chi_low = counts.get(TRUST_CHI_LOW_EVIDENCE, 0)
+    n_level = counts.get(TRUST_LEVEL, 0)
+    n_over = counts.get(TRUST_OVER_REMOVAL, 0)
+    n_ceil = counts.get(TRUST_CEILING, 0)
+    n_under = counts.get(TRUST_UNDER_EXECUTION, 0)
+    n_low = counts.get(TRUST_LOW_EVIDENCE, 0)
+    n_type = counts.get(TRUST_TYPE, 0)
+
+    if n_chi_low:
+        reasons.append(
+            f"{n_chi_low:,}/{n_cell:,} cells flagged chi_low_evidence (empty-droplet pool had too few total UMIs)"
+        )
+        next_steps.append(
+            "pass the full raw Cell Ranger matrix (raw_feature_bc_matrix) with more empty droplets"
+        )
+    if n_level:
+        reasons.append(
+            f"{n_level:,}/{n_cell:,} cells flagged level_risk (type-level ρ well above cross-type reading)"
+        )
+        next_steps.append(
+            "inspect uns['ambidose']['trust']['level_check'] and compare fixed vs mixture ρ"
+        )
+    if n_over:
+        reasons.append(
+            f"{n_over:,}/{n_cell:,} cells flagged over_removal (removed >105% of dose or >50% of cell UMIs)"
+        )
+        next_steps.append(
+            "compare corrected counts with layers['raw_counts'] for affected cell types"
+        )
+    if n_ceil:
+        reasons.append(f"{n_ceil:,}/{n_cell:,} cells flagged ceiling_risk (ρ >= 0.95)")
+        next_steps.append("check whether low-UMI debris/empty droplets were included in cell_barcodes")
+    if sample_unspent:
+        reasons.append(
+            "sample_dose_unspent: less than half of predicted library-wide ambient UMIs were removed"
+        )
+        next_steps.append(
+            "verify that empty-droplet χ matches the library and that merged libraries pass sample_key"
+        )
+    elif n_under:
+        reasons.append(
+            f"{n_under:,}/{n_cell:,} cells flagged under_execution (less than half of estimated dose removed)"
+        )
+    if n_low:
+        reasons.append(f"{n_low:,}/{n_cell:,} cells flagged low_evidence (too few informative genes)")
+    if n_type:
+        reasons.append(
+            f"{n_type:,}/{n_cell:,} cells flagged type_structure_risk (cell group too small or single-type)"
+        )
+    for w in input_warnings:
+        reasons.append(w)
+        if "sample_key" in w:
+            next_steps.append("re-run with sample_key= set to the library/batch column in obs")
+
+    severe_count = n_chi_low + n_level + n_over + n_ceil
+    ok_frac = n_ok / n_cell
+    if (ok_frac < 0.5 and (severe_count >= 0.5 * n_cell or sample_unspent)) or n_ok == 0 and severe_count > 0:
+        verdict = "FAIL"
+    elif reasons:
+        verdict = "WARN"
+    else:
+        verdict = "PASS"
+    # Deduplicate next steps while preserving order
+    next_steps = list(dict.fromkeys(next_steps))
+    return verdict, reasons, next_steps
 
 
 _INTERNAL_DENOISE_OBS = (
@@ -273,6 +458,7 @@ _INTERNAL_DENOISE_OBS = (
     "ambidose_trust_over_removal",
     "ambidose_trust_ceiling",
     "ambidose_trust_low_evidence",
+    "ambidose_trust_chi_low_evidence",
     "ambidose_trust_type_structure",
     "ambidose_trust_level_risk",
 )
@@ -293,14 +479,21 @@ def _print_denoise_summary(
     median_rho: float,
     median_execution_ratio: float | None,
     layer_out: str,
+    trust_meta: dict | None = None,
 ) -> None:
     """Print the result and explain rho-specific QC flags."""
     n_ok = counts.get(TRUST_OK, 0)
     n_flagged = n_cell - n_ok
     ok_pct = 100.0 * n_ok / n_cell if n_cell else 0.0
     flagged_pct = 100.0 * n_flagged / n_cell if n_cell else 0.0
+    trust_meta = trust_meta or {}
+    verdict = trust_meta.get("verdict")
+    verdict_reasons = trust_meta.get("verdict_reasons") or []
+    verdict_next_steps = trust_meta.get("verdict_next_steps") or []
+    sample_unspent = bool(trust_meta.get("sample_dose_unspent", False))
 
     log = get_logger()
+    emit_verdict = log.warning if verdict in ("WARN", "FAIL") else log.info
     log.info("ambidose: denoise completed")
     log.info("  cells corrected:             %s", f"{n_cell:,}")
     log.info("  reference empty droplets:    %s", f"{n_empty:,}")
@@ -324,6 +517,7 @@ def _print_denoise_summary(
         flagged_pct,
     )
     reasons = (
+        (TRUST_CHI_LOW_EVIDENCE, "empty-droplet pool had too few UMIs for reliable χ"),
         (TRUST_LOW_EVIDENCE, "too few informative genes"),
         (TRUST_CEILING, "estimate near the upper limit"),
         (TRUST_TYPE, "cell group too small or insufficiently resolved"),
@@ -335,12 +529,27 @@ def _print_denoise_summary(
         count = counts.get(key, 0)
         if count:
             log.info("    %s: %s", f"{count:,}", explanation)
+    if sample_unspent:
+        pred_u = trust_meta.get("predicted_removed_umi", 0.0)
+        act_u = trust_meta.get("actual_removed_umi", 0.0)
+        log.warning(
+            "ambidose: WARNING: sample_dose_unspent — only %.0f of %.0f predicted ambient UMIs "
+            "were removed (<50%%); empty-droplet χ may not match cell counts well",
+            act_u,
+            pred_u,
+        )
     if n_flagged:
         log.info(
             "ambidose: QC flags concern interpretation of obs['ambidose_rho']; "
             "they are not a recommendation to remove those cells. See the QC "
             "report or obs['ambidose_rho_trust'] for cell-level details."
         )
+    if verdict:
+        emit_verdict("ambidose: overall verdict: %s", verdict)
+        for reason in verdict_reasons:
+            emit_verdict("  reason: %s", reason)
+        for step in verdict_next_steps:
+            emit_verdict("  next step: %s", step)
 
 
 def _load_raw_pool(raw: str | Path | AnnData) -> AnnData:
@@ -411,6 +620,47 @@ def _denoise_onto_filtered(adata: AnnData, raw: str | Path | AnnData, **kwargs) 
             f"raw= requires every filtered barcode to map to the raw pool; "
             f"{len(missing_barcodes)}/{len(whitelist)} are missing"
         )
+    filtered_features = _feature_keys(adata, where="filtered adata")
+    raw_features = _feature_keys(raw_adata, where="raw pool")
+    feature_to_raw_pos = {key: i for i, key in enumerate(raw_features)}
+    missing_features = [key for key in filtered_features if key not in feature_to_raw_pos]
+    if missing_features:
+        raise ValueError(
+            f"raw= requires every filtered feature to map to the raw pool; "
+            f"{len(missing_features)}/{adata.n_vars} are missing"
+        )
+    # Spot-check count agreement between filtered adata.X and raw_adata.X so
+    # passing a raw matrix from a different library with overlapping barcodes
+    # fails fast instead of silently corrupting counts.
+    if adata.n_obs > 0 and adata.n_vars > 0:
+        raw_obs_pos = {name: i for i, name in enumerate(raw_adata.obs_names.astype(str))}
+        n_check = min(200, adata.n_obs)
+        check_idx = np.linspace(0, adata.n_obs - 1, n_check, dtype=np.int64)
+        filt_keys_list = list(filtered_barcodes.keys())
+        raw_row_idx = np.array(
+            [raw_obs_pos[raw_barcodes[filt_keys_list[i]]] for i in check_idx], dtype=np.int64
+        )
+        raw_col_idx = np.array(
+            [feature_to_raw_pos[key] for key in filtered_features], dtype=np.int64
+        )
+        sub_filt = _as_csr(adata.X)[check_idx]
+        filt_is_int, filt_reason = _check_raw_integer_counts(sub_filt)
+        if filt_is_int:
+            sub_raw = _as_csr(raw_adata.X)[raw_row_idx][:, raw_col_idx]
+            diff = (sub_filt.astype(np.float64) - sub_raw.astype(np.float64)).tocsr()
+            if diff.data.size and bool(np.any(np.abs(diff.data) > 1e-6)):
+                raise ValueError(
+                    "raw= count mismatch: adata.X contains integer counts that do not "
+                    "match the raw pool for matched barcodes; verify that raw= points "
+                    "to the same library as adata"
+                )
+        else:
+            get_logger().warning(
+                "ambidose: WARNING: adata.X does not contain raw integer counts (%s), "
+                "so count consistency with raw= could not be verified automatically; "
+                "ensure raw= is from the same library",
+                filt_reason,
+            )
     if sample_key is not None:
         raw_samples = _validated_sample_values(raw_adata, sample_key)
         matched_raw_samples = np.asarray(
@@ -495,9 +745,17 @@ def _denoise_onto_filtered(adata: AnnData, raw: str | Path | AnnData, **kwargs) 
     out.uns["ambidose"] = copy.deepcopy(matched.uns.get("ambidose", {}))
     out.uns["ambidose"]["input_layer"] = None
     if CHI_KEY in cells.uns:
-        chi_frame = cells.uns[CHI_KEY].loc[:, cells_var_names].copy()
-        chi_frame.columns = out.var_names.astype(str)
+        sbg = _chi_frame_to_sample_by_gene(cells, cells.uns[CHI_KEY])
+        sub_sbg = sbg.loc[:, cells_var_names].copy()
+        chi_by_sample = {
+            str(s): sub_sbg.loc[s].to_numpy(dtype=np.float64) for s in sub_sbg.index
+        }
+        chi_frame, sample_key_map = _build_chi_frame(chi_by_sample, out.var_names)
         out.uns[CHI_KEY] = chi_frame
+        if sample_key_map:
+            out.uns["ambidose"]["chi_sample_keys"] = sample_key_map
+        else:
+            out.uns["ambidose"].pop("chi_sample_keys", None)
     has_var_chi = CHI_KEY in out.var.columns
     has_uns_chi = CHI_KEY in out.uns
     if has_var_chi == has_uns_chi:
@@ -548,6 +806,99 @@ def _rollback_unfinished_denoise(fn):
     return wrapper
 
 
+def _denoise_gex_subset(
+    adata: AnnData,
+    *,
+    is_gex: np.ndarray,
+    layer: str | None,
+    layer_out: str,
+    droplet_key: str,
+    **kwargs,
+) -> AnnData:
+    """Run denoise() on Gene Expression features only, preserving non-GEX features untouched."""
+    _reject_view(adata, "denoise")
+    gex_idx = np.flatnonzero(is_gex)
+    non_gex_idx = np.flatnonzero(~is_gex)
+    gex = adata[:, gex_idx].copy()
+    denoise(
+        gex,
+        layer=layer,
+        layer_out=layer_out,
+        droplet_key=droplet_key,
+        gex_only=False,
+        **kwargs,
+    )
+    # Build full-width layers: denoised GEX + untouched original non-GEX
+    orig_in = _as_csr(adata.layers[layer] if layer is not None else adata.X)
+    gex_den = _as_csr(gex.layers[layer_out])
+    # Reassemble column order: map each column from gex_den or orig_in
+    full_den = sparse.lil_matrix(orig_in.shape, dtype=gex_den.dtype)
+    # Use sparse column stacking via csc for speed and exactness
+    gex_csc = gex_den.tocsc()
+    orig_csc = orig_in.tocsc()
+    n_obs, n_vars = orig_in.shape
+    # Fast column-wise reassembly in CSC format
+    cols_data: list[np.ndarray] = []
+    cols_indices: list[np.ndarray] = []
+    indptr = np.zeros(n_vars + 1, dtype=np.int64)
+    gex_pos = {int(v): i for i, v in enumerate(gex_idx)}
+    for j in range(n_vars):
+        if j in gex_pos:
+            k = gex_pos[j]
+            s, e = int(gex_csc.indptr[k]), int(gex_csc.indptr[k + 1])
+            d = gex_csc.data[s:e]
+            idx = gex_csc.indices[s:e]
+        else:
+            s, e = int(orig_csc.indptr[j]), int(orig_csc.indptr[j + 1])
+            d = orig_csc.data[s:e].astype(gex_den.dtype, copy=False)
+            idx = orig_csc.indices[s:e]
+        cols_data.append(d)
+        cols_indices.append(idx)
+        indptr[j + 1] = indptr[j] + d.size
+    data_cat = np.concatenate(cols_data) if cols_data else np.empty(0, dtype=gex_den.dtype)
+    idx_cat = np.concatenate(cols_indices) if cols_indices else np.empty(0, dtype=np.int32)
+    full_den = sparse.csc_matrix((data_cat, idx_cat, indptr), shape=(n_obs, n_vars)).tocsr()
+
+    adata.layers["raw_counts"] = orig_in.copy()
+    adata.layers[layer_out] = full_den
+    if layer is None:
+        adata.X = full_den.copy()
+    for col in gex.obs.columns:
+        if col == droplet_key or col == "n_umi" or col.startswith("ambidose"):
+            adata.obs[col] = gex.obs[col].to_numpy()
+    for col in gex.var.columns:
+        if col == CHI_KEY or col.startswith("ambidose"):
+            vals = gex.var[col].to_numpy()
+            if np.issubdtype(vals.dtype, np.bool_):
+                full_col = np.zeros(n_vars, dtype=bool)
+            elif np.issubdtype(vals.dtype, np.integer):
+                full_col = np.zeros(n_vars, dtype=vals.dtype)
+            elif np.issubdtype(vals.dtype, np.floating):
+                full_col = np.zeros(n_vars, dtype=vals.dtype)
+            else:
+                full_col = np.full(n_vars, "", dtype=object)
+            full_col[gex_idx] = vals
+            adata.var[col] = full_col
+    if CHI_KEY in gex.uns:
+        sbg = _chi_frame_to_sample_by_gene(gex, gex.uns[CHI_KEY])
+        chi_by_sample = {}
+        for s in sbg.index:
+            vec = np.zeros(n_vars, dtype=np.float64)
+            vec[gex_idx] = sbg.loc[s].to_numpy(dtype=np.float64)
+            chi_by_sample[str(s)] = vec
+        chi_frame, sample_key_map = _build_chi_frame(chi_by_sample, adata.var_names)
+        adata.uns[CHI_KEY] = chi_frame
+    else:
+        sample_key_map = {}
+    uns = copy.deepcopy(gex.uns.get("ambidose", {}))
+    uns["gex_only_applied"] = True
+    uns["n_non_gex_excluded"] = int(non_gex_idx.size)
+    if sample_key_map:
+        uns["chi_sample_keys"] = sample_key_map
+    adata.uns["ambidose"] = uns
+    return adata
+
+
 @_rollback_unfinished_denoise
 def denoise(
     adata: AnnData,
@@ -573,6 +924,8 @@ def denoise(
     n_jobs: int | None = None,
     report: bool | str | Path = False,
     doublet_exclude_q: float | None = None,
+    gex_only: bool = True,
+    clamp_level_risk: bool = True,
 ) -> AnnData:
     """Recommended entry: classify (if needed), estimate χ, dose, subtract.
 
@@ -708,7 +1061,53 @@ def denoise(
             typing_fast=typing_fast,
             n_jobs=n_jobs,
             report=report,
+            gex_only=gex_only,
+            clamp_level_risk=clamp_level_risk,
         )
+    if gex_only and "feature_types" in adata.var.columns:
+        ft = adata.var["feature_types"].astype(str)
+        is_gex = (ft == "Gene Expression").to_numpy()
+        if not is_gex.all():
+            if not is_gex.any():
+                raise ValueError(
+                    "var['feature_types'] contains no 'Gene Expression' features; "
+                    "pass gex_only=False to include non-GEX features"
+                )
+            non_gex_counts = ft[~is_gex].value_counts().to_dict()
+            get_logger().warning(
+                "ambidose: WARNING: detected non-'Gene Expression' features (%s); "
+                "restricting ambient estimation and subtraction to %d 'Gene Expression' "
+                "features (non-GEX features are preserved unchanged in layers[%r]; "
+                "pass gex_only=False to include all features)",
+                non_gex_counts,
+                int(is_gex.sum()),
+                layer_out,
+            )
+            return _denoise_gex_subset(
+                adata,
+                is_gex=is_gex,
+                sample_key=sample_key,
+                type_key=type_key,
+                empty_umi_max=empty_umi_max,
+                cell_barcodes=cell_barcodes,
+                expect_cells=expect_cells,
+                cell_calling=cell_calling,
+                max_cells=max_cells,
+                droplet_key=droplet_key,
+                layer=layer,
+                layer_out=layer_out,
+                clip_negative=clip_negative,
+                evidence_mode=evidence_mode,
+                cross_type_anchor=cross_type_anchor,
+                relax_hk_when_soup_like=relax_hk_when_soup_like,
+                cap_high_u_to_remaining=cap_high_u_to_remaining,
+                high_u_remaining_multiplier=high_u_remaining_multiplier,
+                typing_fast=typing_fast,
+                n_jobs=n_jobs,
+                report=report,
+                doublet_exclude_q=doublet_exclude_q,
+                clamp_level_risk=clamp_level_risk,
+            )
     input_matrix = adata.layers[layer] if layer is not None else adata.X
     if "raw_counts" in adata.layers and not _same_matrix(adata.layers["raw_counts"], input_matrix):
         source = f"layers[{layer!r}]" if layer is not None else "X"
@@ -891,6 +1290,11 @@ def denoise(
             _validate_chi_frame(adata, sk)
     uns = dict(adata.uns.get("ambidose", {}))
     uns["sample_key"] = sk
+    input_warnings = _warn_if_possible_multi_library(adata, sample_key=sk)
+    if input_warnings:
+        uns["input_warnings"] = input_warnings
+    else:
+        uns.pop("input_warnings", None)
     adata.uns["ambidose"] = uns
     if not chi_ready:
         get_logger().info("ambidose: estimating ambient profile (χ) from empty droplets...")
@@ -932,6 +1336,7 @@ def denoise(
             layer=layer,
             evidence_mode=evidence_mode,
             doublet_exclude_q=doublet_exclude_q,
+            clamp_level_risk=clamp_level_risk,
         )
     with _StageProgress("subtracting ambient counts"):
         subtract(
@@ -993,6 +1398,7 @@ def denoise(
         median_rho=float(np.median(rho)) if n_cell else 0.0,
         median_execution_ratio=median_execution_ratio,
         layer_out=layer_out,
+        trust_meta=adata.uns.get("ambidose", {}).get("trust"),
     )
     _clear_internal_denoise_obs(adata)
     uns = dict(adata.uns.get("ambidose", {}))
@@ -1002,11 +1408,22 @@ def denoise(
         from .reporting import write_report
 
         report_path = Path("ambidose_report.html") if report is True else Path(report)
-        write_report(adata, report_path)
-        get_logger().info("ambidose: wrote QC report to %s", report_path.resolve())
-        uns = dict(adata.uns.get("ambidose", {}))
-        uns["report_completed"] = True
-        adata.uns["ambidose"] = uns
+        try:
+            write_report(adata, report_path)
+            get_logger().info("ambidose: wrote QC report to %s", report_path.resolve())
+            uns = dict(adata.uns.get("ambidose", {}))
+            uns["report_completed"] = True
+            adata.uns["ambidose"] = uns
+        except Exception as exc:
+            get_logger().warning(
+                "ambidose: WARNING: denoising completed, but writing QC report to %s failed: %s",
+                report_path,
+                exc,
+            )
+            uns = dict(adata.uns.get("ambidose", {}))
+            uns["report_completed"] = False
+            uns["report_error"] = str(exc)
+            adata.uns["ambidose"] = uns
     return adata
 
 

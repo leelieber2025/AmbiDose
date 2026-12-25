@@ -315,7 +315,7 @@ def test_sample_named_all_does_not_collide_with_no_sample_sentinel():
     ad = _cells(ad)
     estimate_chi(ad, sample_key="sample")
     chi_df = ad.uns[CHI_KEY]
-    assert "_all" in chi_df.index
+    assert "_all" in chi_df.columns
     cells = ad[ad.obs["droplet"].to_numpy() == "cell"].copy()
     cells.obs["cell_type"] = "t0"
     d = estimate_dose(cells, type_key="cell_type", sample_key="sample")

@@ -3,11 +3,42 @@
 from __future__ import annotations
 
 import argparse
+import logging
 import sys
 from pathlib import Path
 
-from ._shared import get_logger
+from ._shared import (
+    _build_chi_frame,
+    _chi_frame_to_sample_by_gene,
+    get_logger,
+)
 from ._version import __version__
+
+
+def _add_verbosity_args(p: argparse.ArgumentParser) -> None:
+    grp = p.add_mutually_exclusive_group()
+    grp.add_argument(
+        "-q",
+        "--quiet",
+        action="store_true",
+        default=argparse.SUPPRESS,
+        help="suppress informational progress output (warnings and errors only)",
+    )
+    grp.add_argument(
+        "-v",
+        "--verbose",
+        action="store_true",
+        default=argparse.SUPPRESS,
+        help="enable verbose debug logging",
+    )
+
+
+def _configure_cli_logging(args: argparse.Namespace) -> None:
+    log = get_logger()
+    if getattr(args, "quiet", False):
+        log.setLevel(logging.WARNING)
+    elif getattr(args, "verbose", False):
+        log.setLevel(logging.DEBUG)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -16,9 +47,11 @@ def main(argv: list[str] | None = None) -> int:
         description="Per-cell ambient dose removal using empty droplets for χ.",
     )
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
+    _add_verbosity_args(parser)
     sub = parser.add_subparsers(dest="cmd")
 
     p_inspect = sub.add_parser("inspect", help="Validate input and cell-whitelist matching")
+    _add_verbosity_args(p_inspect)
     p_inspect.add_argument("--input")
     p_inspect.add_argument("--manifest")
     p_inspect.add_argument("--cell-barcodes", default=None)
@@ -26,6 +59,7 @@ def main(argv: list[str] | None = None) -> int:
     p_inspect.add_argument("--output-json", default=None)
 
     p_est = sub.add_parser("estimate-chi", help="SoupX-style χ from empty droplets")
+    _add_verbosity_args(p_est)
     p_est.add_argument(
         "--input",
         required=True,
@@ -52,6 +86,7 @@ def main(argv: list[str] | None = None) -> int:
     p_est.add_argument("--top", type=int, default=20, help="print top ambient genes")
 
     p_den = sub.add_parser("denoise", help="Estimate χ and per-cell dose, subtract d·χ")
+    _add_verbosity_args(p_den)
     p_den.add_argument("--input", help="raw .h5 / .h5ad / mtx directory")
     p_den.add_argument("--root", help="directory of 10x sample folders")
     p_den.add_argument("--manifest", help="TSV: library, raw_counts, cell_barcodes")
@@ -149,6 +184,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.cmd is None:
         parser.print_help()
         return 0
+    _configure_cli_logging(args)
     try:
         if args.cmd == "inspect":
             return _inspect(args)
@@ -156,7 +192,12 @@ def main(argv: list[str] | None = None) -> int:
             return _estimate_chi(args)
         if args.cmd == "denoise":
             return _denoise(args)
-    except (FileNotFoundError, KeyError, ValueError) as exc:
+    except FileNotFoundError as exc:
+        msg = str(exc)
+        if not msg or (exc.strerror is None and not msg.lower().startswith("path not found")):
+            msg = f"path not found: {msg}"
+        raise SystemExit(msg) from None
+    except (KeyError, ValueError, OSError) as exc:
         raise SystemExit(str(exc)) from None
     parser.error(f"unknown command {args.cmd}")
     return 2
@@ -165,13 +206,15 @@ def main(argv: list[str] | None = None) -> int:
 def _inspect(args: argparse.Namespace) -> int:
     import json
 
-    from .io import read_manifest
+    from .io import check_writable_output, read_manifest
     from .reporting import _aggregate_status, inspect_input, write_inspection_json
 
     if sum(value is not None for value in (args.input, args.manifest)) != 1:
         raise SystemExit("pass exactly one of --input or --manifest")
     if args.manifest and args.cell_barcodes:
         raise SystemExit("--cell-barcodes is for single-sample --input, not --manifest")
+    if args.output_json:
+        check_writable_output(args.output_json, is_dir=False)
     if args.manifest:
         libraries = {
             row.library: inspect_input(
@@ -227,8 +270,11 @@ def _resolve_cli_sample_key(adata, requested: str | None) -> str | None:
 def _estimate_chi(args: argparse.Namespace) -> int:
     import pandas as pd
 
+    from .io import check_writable_output
     from .pp import classify_droplets, estimate_chi
 
+    if args.output:
+        check_writable_output(args.output, is_dir=False)
     adata, detected_barcodes = _load(Path(args.input))
     empty_max = args.empty_umi_max
     cell_bc = _read_barcode_file(args.cell_barcodes or detected_barcodes)
@@ -250,7 +296,11 @@ def _estimate_chi(args: argparse.Namespace) -> int:
     # returns has no sample names at all, so CSV output built from that
     # alone had 0/1/2/... row labels and no way to tell which row was which
     # sample; use the indexed version whenever it exists.
-    chi_df = adata.uns.get(CHI_KEY) if chi.ndim == 2 else None
+    chi_df = (
+        _chi_frame_to_sample_by_gene(adata, adata.uns[CHI_KEY])
+        if chi.ndim == 2 and CHI_KEY in adata.uns
+        else None
+    )
     _print_chi(adata, chi, top=args.top, chi_df=chi_df)
 
     if args.output:
@@ -340,11 +390,10 @@ def _denoise_root(args: argparse.Namespace):
     from anndata import concat
 
     from .io import (
-        find_10x_mtx_samples,
+        find_10x_samples,
         find_filtered_barcodes,
         normalize_barcode,
         read_10x_barcodes,
-        read_10x_mtx,
     )
     from .pp import CHI_KEY, call_cells, classify_droplets, estimate_chi
 
@@ -362,15 +411,18 @@ def _denoise_root(args: argparse.Namespace):
             "omit --max-cells to keep per-library filtered barcodes as-is"
         )
     sample_key = args.sample_key or "sample"
-    found = find_10x_mtx_samples(args.root)
+    found = find_10x_samples(args.root)
     if not found:
-        raise SystemExit(f"no 10x mtx samples under {args.root}")
+        raise SystemExit(
+            f"no 10x samples (raw_feature_bc_matrix[.h5] or mtx directories) found under "
+            f"{args.root}; for custom layouts or Cell Ranger multi outputs, use --manifest"
+        )
     blocks = []
     chi_map = {}
     for name, path in found.items():
         print(f"read {name}")
-        ad = read_10x_mtx(path)
-        bc = find_filtered_barcodes(path)
+        ad, detected_bc = _load(path)
+        bc = detected_bc or find_filtered_barcodes(path)
         if bc is not None:
             print(f"  auto-detected filtered barcodes at {bc}")
             whitelist = read_10x_barcodes(bc)
@@ -396,8 +448,8 @@ def _denoise_root(args: argparse.Namespace):
         else:
             raise SystemExit(
                 f"{path}: no filtered barcodes; denoise --root needs Cell Ranger "
-                "filtered lists (or pass each library through --input --cell-barcodes). "
-                "UMI-threshold cell calling is not a product path"
+                "filtered lists (or pass each library through --input --cell-barcodes "
+                "or --manifest). UMI-threshold cell calling is not a product path"
             )
         estimate_chi(ad, sample_key=None)
         keep = ad.obs["ambidose_droplet"].astype(str).isin(["empty", "cell"])
@@ -417,9 +469,16 @@ def _denoise_root(args: argparse.Namespace):
         keys=names,
         index_unique="-",
     )
-    adata.uns[CHI_KEY] = pd.DataFrame(
-        {k: v.reindex(adata.var_names.astype(str)) for k, v in chi_map.items()}
-    ).T
+    chi_by_sample = {
+        k: v.reindex(adata.var_names.astype(str)).to_numpy(dtype=float)
+        for k, v in chi_map.items()
+    }
+    chi_frame, sample_key_map = _build_chi_frame(chi_by_sample, adata.var_names)
+    adata.uns[CHI_KEY] = chi_frame
+    if sample_key_map:
+        run = dict(adata.uns.get("ambidose", {}))
+        run["chi_sample_keys"] = sample_key_map
+        adata.uns["ambidose"] = run
     if CHI_KEY in adata.var.columns:
         del adata.var[CHI_KEY]
     return adata
@@ -498,9 +557,16 @@ def _denoise_manifest(args: argparse.Namespace):
         keys=[row.library for row in rows],
         index_unique="-",
     )
-    combined.uns[CHI_KEY] = pd.DataFrame(
-        {key: value.reindex(combined.var_names.astype(str)) for key, value in chi_map.items()}
-    ).T
+    chi_by_sample = {
+        key: value.reindex(combined.var_names.astype(str)).to_numpy(dtype=float)
+        for key, value in chi_map.items()
+    }
+    chi_frame, sample_key_map = _build_chi_frame(chi_by_sample, combined.var_names)
+    combined.uns[CHI_KEY] = chi_frame
+    if sample_key_map:
+        run = dict(combined.uns.get("ambidose", {}))
+        run["chi_sample_keys"] = sample_key_map
+        combined.uns["ambidose"] = run
     if CHI_KEY in combined.var.columns:
         del combined.var[CHI_KEY]
     return combined
@@ -531,7 +597,7 @@ def _print_run_summary(data: dict) -> None:
 
 
 def _denoise(args: argparse.Namespace) -> int:
-    from .io import write_10x_mtx, write_h5ad
+    from .io import check_writable_output, write_10x_mtx, write_h5ad
     from .pp import analysis_ready, denoise, mark_doublets, require_run_keys
     from .reporting import summarize, write_report, write_summary_json
 
@@ -547,6 +613,8 @@ def _denoise(args: argparse.Namespace) -> int:
             "10x-mtx writes the denoised cell matrix as X (no layers). "
             "Pass --cells-only, or use --output-format h5ad"
         )
+    # Fail fast if the output path is not writable before spending minutes computing.
+    check_writable_output(args.output, is_dir=(args.output_format == "10x-mtx"))
     # None means "not specified". denoise() uses a filtered list as-is when
     # one is present. Without a list or --expected-cells, the CLI sets diem
     # so denoise() does not fall through to the smoke-only UMI cutoff.
@@ -627,23 +695,6 @@ def _denoise(args: argparse.Namespace) -> int:
             flush=True,
         )
         mark_doublets(adata, type_key=type_col, sample_key=sample_key, layer="raw_counts")
-    summary = summarize(adata)
-    report_path = args.report
-    if report_path is None:
-        out_path = Path(args.output)
-        report_path = str(
-            out_path / "ambidose_report.html"
-            if args.output_format == "10x-mtx"
-            else out_path.with_name(out_path.stem + "_report.html")
-        )
-    if str(report_path).strip().lower() != "off":
-        write_report(adata, report_path, summary=summary)
-        get_logger().info("QC report: %s", report_path)
-        print(report_path)
-    _print_run_summary(summary)
-    if args.summary_json:
-        write_summary_json(adata, args.summary_json, summary=summary)
-        print(args.summary_json)
     print("[6/6] writing output")
     require_run_keys(adata)
     if args.output_format == "10x-mtx":
@@ -657,6 +708,42 @@ def _denoise(args: argparse.Namespace) -> int:
         output = analysis_ready(adata) if args.cells_only else adata
         write_h5ad(output, args.output)
     print(args.output)
+
+    summary = summarize(adata)
+    report_path = args.report
+    if report_path is None:
+        out_path = Path(args.output)
+        report_path = str(
+            out_path / "ambidose_report.html"
+            if args.output_format == "10x-mtx"
+            else out_path.with_name(out_path.stem + "_report.html")
+        )
+    if str(report_path).strip().lower() != "off":
+        try:
+            write_report(adata, report_path, summary=summary)
+            get_logger().info("QC report: %s", report_path)
+            print(report_path)
+        except Exception as exc:
+            get_logger().warning(
+                "ambidose: WARNING: output data was saved to %s, but writing QC report "
+                "to %s failed: %s",
+                args.output,
+                report_path,
+                exc,
+            )
+    _print_run_summary(summary)
+    if args.summary_json:
+        try:
+            write_summary_json(adata, args.summary_json, summary=summary)
+            print(args.summary_json)
+        except Exception as exc:
+            get_logger().warning(
+                "ambidose: WARNING: output data was saved to %s, but writing summary JSON "
+                "to %s failed: %s",
+                args.output,
+                args.summary_json,
+                exc,
+            )
     return 0
 
 

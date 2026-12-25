@@ -24,6 +24,7 @@ SAMPLE_KEY_DEFAULT = None
 CLUSTER_KEY = "ambidose_cluster"
 RHO_TRUST_KEY = "ambidose_rho_trust"
 TRUST_OK = "ok"
+TRUST_CHI_LOW_EVIDENCE = "chi_low_evidence"
 TRUST_LOW_EVIDENCE = "low_evidence"
 TRUST_CEILING = "ceiling_risk"
 TRUST_TYPE = "type_structure_risk"
@@ -38,6 +39,12 @@ SHRINK_K = 8.0
 MIN_GENES = 8
 MIN_VALID = 5
 MIN_TYPE_CELLS = 10
+MIN_CHI_EMPTY_UMI = 5_000.0
+
+
+def _chi_empty_umi_threshold(n_vars: int) -> float:
+    """Minimum recommended total UMI across empty droplets for a reliable χ."""
+    return float(min(MIN_CHI_EMPTY_UMI, 2.0 * max(int(n_vars), 1)))
 
 
 def indices_excluding_high_doublet(idx, scores, q):
@@ -93,6 +100,21 @@ class _LiveStderrHandler(logging.StreamHandler):
     def stream(self, value):
         pass
 
+    def emit(self, record: logging.LogRecord) -> None:
+        # Avoid duplicate stderr output when a parent logger (e.g. root via
+        # logging.basicConfig) already has a StreamHandler writing to stderr.
+        parent = logging.getLogger("ambidose").parent
+        while parent is not None:
+            for h in parent.handlers:
+                if (
+                    isinstance(h, logging.StreamHandler)
+                    and type(h) is logging.StreamHandler
+                    and getattr(h, "stream", None) is sys.stderr
+                ):
+                    return
+            parent = parent.parent
+        super().emit(record)
+
 
 def get_logger() -> logging.Logger:
     """Package logger. Messages go to stderr so CLI stdout stays machine-readable."""
@@ -101,8 +123,8 @@ def get_logger() -> logging.Logger:
         handler = _LiveStderrHandler()
         handler.setFormatter(logging.Formatter("%(message)s"))
         log.addHandler(handler)
+    if log.level == logging.NOTSET:
         log.setLevel(logging.INFO)
-        log.propagate = False
     return log
 
 
@@ -430,9 +452,8 @@ def _thread_worker_count(
     return max(1, min(cpu_n, requested, int(n_tasks), mem_n))
 
 
-def _require_raw_integer_counts(adata: AnnData, *, layer: str | None, fname: str) -> None:
-    """Reject non-finite, negative, or non-integer count matrices."""
-    matrix = adata.layers[layer] if layer is not None else adata.X
+def _check_raw_integer_counts(matrix) -> tuple[bool, str]:
+    """Return ``(ok, reason)`` checking whether ``matrix`` holds raw integer UMI counts."""
     if sparse.issparse(matrix):
         if matrix.format in ("csr", "csc", "coo"):
             data = matrix.data
@@ -441,30 +462,42 @@ def _require_raw_integer_counts(adata: AnnData, *, layer: str | None, fname: str
     else:
         data = np.asarray(matrix).ravel()
     if data.size == 0:
-        return
+        return True, ""
     if np.issubdtype(data.dtype, np.unsignedinteger):
-        return
+        return True, ""
     if np.issubdtype(data.dtype, np.signedinteger):
         if (data < 0).any():
-            raise ValueError(f"{fname}() requires raw integer UMI counts; found negative values")
-        return
+            return False, "found negative values"
+        return True, ""
     if not np.isfinite(data).all():
-        raise ValueError(f"{fname}() requires raw integer UMI counts; found non-finite values")
+        return False, "found non-finite values"
     if (data < 0).any():
-        raise ValueError(f"{fname}() requires raw integer UMI counts; found negative values")
+        return False, "found negative values"
     # rtol=0: default rtol=1e-5 scales with magnitude, so CPM/CP10K values
     # around 1e4-1e5 can look "integer" (e.g. 100000.4 ~ 100000.0).
     if not np.allclose(data, np.rint(data), rtol=0, atol=1e-6):
-        hint = ""
-        if layer is None:
-            raw_looking = [name for name in ("counts", "raw_counts", "raw") if name in adata.layers]
-            if raw_looking:
-                hint = f" adata.layers has {raw_looking!r}; pass layer={raw_looking[0]!r}?"
-        raise ValueError(
-            f"{fname}() requires raw integer UMI counts in adata.X "
-            "(or the given layer). Normalized, log1p, or scaled matrices are "
-            f"rejected because rounding them can invent counts.{hint}"
-        )
+        return False, "non-integer values (normalized, log1p, or scaled)"
+    return True, ""
+
+
+def _require_raw_integer_counts(adata: AnnData, *, layer: str | None, fname: str) -> None:
+    """Reject non-finite, negative, or non-integer count matrices."""
+    matrix = adata.layers[layer] if layer is not None else adata.X
+    ok, reason = _check_raw_integer_counts(matrix)
+    if ok:
+        return
+    if "non-integer" not in reason:
+        raise ValueError(f"{fname}() requires raw integer UMI counts; {reason}")
+    hint = ""
+    if layer is None:
+        raw_looking = [name for name in ("counts", "raw_counts", "raw") if name in adata.layers]
+        if raw_looking:
+            hint = f" adata.layers has {raw_looking!r}; pass layer={raw_looking[0]!r}?"
+    raise ValueError(
+        f"{fname}() requires raw integer UMI counts in adata.X "
+        "(or the given layer). Normalized, log1p, or scaled matrices are "
+        f"rejected because rounding them can invent counts.{hint}"
+    )
 
 
 def _stable_count_order(adata: AnnData, totals: np.ndarray, idx=None) -> np.ndarray:
@@ -604,31 +637,92 @@ def _validate_chi_vector(values, n_vars: int, *, where: str) -> np.ndarray:
     return chi
 
 
+def _build_chi_frame(
+    chi_by_sample: dict[str, np.ndarray], var_names
+) -> tuple[pd.DataFrame, dict[str, str]]:
+    """Build a gene-by-sample χ DataFrame safe for HDF5 serialization.
+
+    Columns are sample names (avoiding one HDF5 dataset per gene). If any
+    sample name contains ``/``, its column uses an HDF5-safe storage key and
+    ``sample_key_map`` maps that key back to the original sample name.
+    """
+    genes = pd.Index(var_names).astype(str)
+    cols: dict[str, np.ndarray] = {}
+    sample_key_map: dict[str, str] = {}
+    for name, values in chi_by_sample.items():
+        sname = str(name)
+        if "/" in sname:
+            col_key = _sample_storage_id(sname)
+            sample_key_map[col_key] = sname
+        else:
+            col_key = sname
+        cols[col_key] = np.asarray(values, dtype=np.float64)
+    return pd.DataFrame(cols, index=genes), sample_key_map
+
+
+def _chi_frame_to_sample_by_gene(adata: AnnData, frame: pd.DataFrame) -> pd.DataFrame:
+    """Normalize a gene-by-sample (canonical) or legacy sample-by-gene χ frame
+    to a sample-by-gene DataFrame with original sample names on the index."""
+    if not isinstance(frame, pd.DataFrame):
+        raise ValueError(f"uns[{CHI_KEY!r}] must be a gene-by-sample or sample-by-gene DataFrame")
+    if not frame.index.is_unique or not frame.columns.is_unique:
+        raise ValueError(f"uns[{CHI_KEY!r}] must have unique sample and gene labels")
+    genes = adata.var_names.astype(str)
+    gene_set = set(genes)
+    idx_str = frame.index.astype(str)
+    col_str = frame.columns.astype(str)
+    sample_key_map = {}
+    stored_amb = adata.uns.get("ambidose")
+    if isinstance(stored_amb, dict) and isinstance(stored_amb.get("chi_sample_keys"), dict):
+        sample_key_map = {str(k): str(v) for k, v in stored_amb["chi_sample_keys"].items()}
+    # Prefer gene-by-sample orientation (index == genes) when unambiguous.
+    if set(idx_str) == gene_set and set(col_str) != gene_set:
+        out = frame.T.copy()
+        out.index = pd.Index([sample_key_map.get(str(c), str(c)) for c in out.index])
+        out.columns = out.columns.astype(str)
+        return out
+    if set(col_str) == gene_set and set(idx_str) != gene_set:
+        out = frame.copy()
+        out.index = pd.Index([sample_key_map.get(str(r), str(r)) for r in out.index])
+        out.columns = out.columns.astype(str)
+        return out
+    # Ambiguous (e.g. square where index and columns both match genes) or mismatch:
+    # check if columns look like mapped sample keys first, else treat as gene-by-sample
+    # if index matches genes, otherwise keep as-is for downstream validation error.
+    if set(idx_str) == gene_set:
+        out = frame.T.copy()
+        out.index = pd.Index([sample_key_map.get(str(c), str(c)) for c in out.index])
+        out.columns = out.columns.astype(str)
+        return out
+    out = frame.copy()
+    out.index = pd.Index([sample_key_map.get(str(r), str(r)) for r in out.index])
+    out.columns = out.columns.astype(str)
+    return out
+
+
 def _validate_chi_frame(adata: AnnData, sample_key: str) -> pd.DataFrame:
     if CHI_KEY in adata.var.columns:
         raise ValueError("ambiguous χ state: both var and uns representations are present")
     frame = adata.uns.get(CHI_KEY)
     if not isinstance(frame, pd.DataFrame):
-        raise ValueError(f"uns[{CHI_KEY!r}] must be a sample-by-gene DataFrame")
+        raise ValueError(f"uns[{CHI_KEY!r}] must be a gene-by-sample or sample-by-gene DataFrame")
     if not frame.index.is_unique or not frame.columns.is_unique:
         raise ValueError(f"uns[{CHI_KEY!r}] must have unique sample and gene labels")
+    genes = adata.var_names.astype(str)
+    if not genes.is_unique:
+        raise ValueError(f"adata.var_names must be unique when validating uns[{CHI_KEY!r}]")
+    aligned = _chi_frame_to_sample_by_gene(adata, frame)
     samples = _validated_sample_values(adata, sample_key)
     expected_samples = set(samples.unique())
-    actual_samples = set(frame.index.astype(str))
+    actual_samples = set(aligned.index.astype(str))
     if actual_samples != expected_samples:
         raise ValueError(
             f"uns[{CHI_KEY!r}] sample labels do not match obs[{sample_key!r}]: "
             f"missing={sorted(expected_samples - actual_samples)}, "
             f"extra={sorted(actual_samples - expected_samples)}"
         )
-    genes = adata.var_names.astype(str)
-    if not genes.is_unique:
-        raise ValueError(f"adata.var_names must be unique when validating uns[{CHI_KEY!r}]")
-    if set(frame.columns.astype(str)) != set(genes):
+    if set(aligned.columns.astype(str)) != set(genes):
         raise ValueError(f"uns[{CHI_KEY!r}] gene labels must exactly match adata.var_names")
-    aligned = frame.copy()
-    aligned.columns = aligned.columns.astype(str)
-    aligned.index = aligned.index.astype(str)
     if not aligned.index.is_unique:
         raise ValueError(f"uns[{CHI_KEY!r}] sample labels collide after string conversion")
     if not aligned.columns.is_unique:

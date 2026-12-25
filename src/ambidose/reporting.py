@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import os
+import tempfile
 from base64 import b64encode
 from html import escape
 from io import BytesIO
@@ -13,8 +15,35 @@ import pandas as pd
 from anndata import AnnData
 from scipy import sparse
 
-from ._shared import EMPTY_TYPES, _validated_type_values
+from ._shared import (
+    EMPTY_TYPES,
+    _check_raw_integer_counts,
+    _chi_empty_umi_threshold,
+    _chi_frame_to_sample_by_gene,
+    _validated_type_values,
+)
 from .io import normalize_barcode, read_10x_barcodes, read_10x_h5, read_10x_mtx, sniff_input
+
+
+def _atomic_write_text(path: Path, text: str, *, encoding: str = "utf-8") -> Path:
+    """Write text atomically to ``path`` via a sibling temp file + os.replace."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent)
+    )
+    os.close(fd)
+    tmp_path = Path(tmp_name)
+    try:
+        tmp_path.write_text(text, encoding=encoding)
+        os.replace(tmp_path, path)
+    except BaseException:
+        if tmp_path.exists():
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+        raise
+    return path
 
 
 def _stable_top_n(values: np.ndarray, names, n: int) -> np.ndarray:
@@ -94,6 +123,7 @@ def summarize(adata: AnnData, *, layer: str | None = None) -> dict:
         trust_s = trust.astype(str).to_numpy()
         cell_trust = trust_s[is_cell]
         out["n_trust_ok"] = int((cell_trust == "ok").sum())
+        out["n_trust_chi_low_evidence"] = int((cell_trust == "chi_low_evidence").sum())
         out["n_trust_low_evidence"] = int((cell_trust == "low_evidence").sum())
         out["n_trust_ceiling_risk"] = int((cell_trust == "ceiling_risk").sum())
         out["n_trust_type_structure_risk"] = int((cell_trust == "type_structure_risk").sum())
@@ -105,6 +135,16 @@ def summarize(adata: AnnData, *, layer: str | None = None) -> dict:
             "they are not cell-filtering recommendations."
         )
     run = adata.uns.get("ambidose", {})
+    trust_meta = run.get("trust", {}) if isinstance(run, dict) else {}
+    if isinstance(trust_meta, dict):
+        if "verdict" in trust_meta:
+            out["verdict"] = str(trust_meta["verdict"])
+        if "verdict_reasons" in trust_meta:
+            out["verdict_reasons"] = list(trust_meta["verdict_reasons"])
+        if "verdict_next_steps" in trust_meta:
+            out["verdict_next_steps"] = list(trust_meta["verdict_next_steps"])
+        if "sample_dose_unspent" in trust_meta:
+            out["sample_dose_unspent"] = bool(trust_meta["sample_dose_unspent"])
     removal = run.get("removal", {}) if isinstance(run, dict) else {}
     ratio_percentiles = removal.get("execution_ratio_percentiles", {})
     if ratio_percentiles:
@@ -180,7 +220,7 @@ def summarize(adata: AnnData, *, layer: str | None = None) -> dict:
             {"gene": str(adata.var_names[i]), "chi": float(values[i])} for i in top
         ]
     elif "ambidose_chi" in adata.uns:
-        frame = adata.uns["ambidose_chi"]
+        frame = _chi_frame_to_sample_by_gene(adata, adata.uns["ambidose_chi"])
 
         def _top_for_library(name):
             row = frame.loc[name]
@@ -230,12 +270,10 @@ def _report_diagnostics(uns) -> dict:
 
 
 def write_summary_json(adata: AnnData, path: str | Path, *, summary: dict | None = None) -> Path:
-    """Write :func:`summarize` as JSON."""
+    """Write :func:`summarize` as JSON atomically."""
     out = Path(path)
-    out.parent.mkdir(parents=True, exist_ok=True)
     data = summarize(adata) if summary is None else summary
-    out.write_text(json.dumps(_jsonable(data), indent=2, sort_keys=True) + "\n")
-    return out
+    return _atomic_write_text(out, json.dumps(_jsonable(data), indent=2, sort_keys=True) + "\n")
 
 
 def guess_gene_symbol_style(var_names) -> str:
@@ -308,26 +346,31 @@ def inspect_input(path: str | Path, *, cell_barcodes=None, empty_umi_max: int = 
             matrix_bytes = x_csr.data.nbytes + x_csr.indices.nbytes + x_csr.indptr.nbytes
     else:
         matrix_bytes = np.asarray(adata.X).nbytes
+    raw_ok, raw_reason = _check_raw_integer_counts(adata.X)
+    empty_total_umi = float(totals[empty_candidates].sum()) if bool(empty_candidates.any()) else 0.0
+    feature_type_counts = (
+        adata.var["feature_types"].astype(str).value_counts().to_dict()
+        if "feature_types" in adata.var
+        else {"Gene Expression": int(adata.n_vars)}
+    )
     report = {
         "kind": resolved.kind,
         "input": str(Path(path)),
         "raw_matrix": str(resolved.raw),
         "n_droplets": int(adata.n_obs),
         "n_genes": int(adata.n_vars),
+        "raw_counts_valid": bool(raw_ok),
         "estimated_matrix_memory_gib": float(matrix_bytes / 1024**3),
         "empty_umi_max": int(empty_umi_max),
         "n_empty_candidates": int(empty_candidates.sum()),
+        "empty_total_umi": empty_total_umi,
         "whitelist_source": None if source is None else str(source),
         "whitelist_mode": "missing"
         if source is None
         else "external"
         if cell_barcodes is not None
         else "cellranger_auto",
-        "feature_types": (
-            adata.var["feature_types"].astype(str).value_counts().to_dict()
-            if "feature_types" in adata.var
-            else {"Gene Expression": int(adata.n_vars)}
-        ),
+        "feature_types": feature_type_counts,
         "gene_symbol_style": guess_gene_symbol_style(adata.var_names),
         "obs_columns": [str(x) for x in adata.obs.columns],
     }
@@ -339,14 +382,50 @@ def inspect_input(path: str | Path, *, cell_barcodes=None, empty_umi_max: int = 
             whitelist_match_fraction=float(matched / len(wanted)) if wanted else 0.0,
         )
     problems = []
+    errors = []
+    if not raw_ok:
+        msg = (
+            f"matrix does not contain raw integer UMI counts ({raw_reason}); "
+            "denoise requires raw integer counts"
+        )
+        problems.append(msg)
+        errors.append(msg)
     if source is None:
         problems.append("no cell whitelist found; UMI-threshold mode is smoke-only")
     elif report.get("n_whitelist_matched", 0) == 0:
-        problems.append("no whitelist barcodes matched the raw matrix")
+        msg = "no whitelist barcodes matched the raw matrix"
+        problems.append(msg)
+        errors.append(msg)
+    elif report.get("n_whitelist_matched", 0) < report.get("n_whitelist", 0):
+        msg = (
+            f"only {report['n_whitelist_matched']}/{report['n_whitelist']} whitelist "
+            "barcodes matched the raw matrix; denoise requires all whitelist barcodes "
+            "to be present"
+        )
+        problems.append(msg)
+        errors.append(msg)
     if report["n_empty_candidates"] < 10:
-        problems.append("fewer than 10 candidate empty droplets")
+        msg = (
+            f"fewer than 10 candidate empty droplets ({report['n_empty_candidates']}); "
+            "denoise requires at least 10 empty droplets"
+        )
+        problems.append(msg)
+        errors.append(msg)
+    else:
+        chi_umi_min = _chi_empty_umi_threshold(adata.n_vars)
+        if empty_total_umi < chi_umi_min:
+            problems.append(
+                f"low empty-droplet UMI total ({empty_total_umi:.0f} < {chi_umi_min:.0f}); "
+                "ambient profile χ may be noisy (chi_low_evidence)"
+            )
+    non_gex = {k: v for k, v in feature_type_counts.items() if k != "Gene Expression"}
+    if non_gex:
+        problems.append(
+            f"non-Gene Expression features detected ({non_gex}); "
+            "denoise defaults to Gene Expression features only"
+        )
     report["problems"] = problems
-    if any("no whitelist barcodes" in p for p in problems):
+    if errors:
         report["status"] = "error"
     elif problems:
         report["status"] = "warn"
@@ -356,11 +435,9 @@ def inspect_input(path: str | Path, *, cell_barcodes=None, empty_umi_max: int = 
 
 
 def write_inspection_json(report: dict, path: str | Path) -> Path:
-    """Write an inspect_input result as JSON."""
+    """Write an inspect_input result as JSON atomically."""
     out = Path(path)
-    out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_text(json.dumps(_jsonable(report), indent=2, sort_keys=True) + "\n")
-    return out
+    return _atomic_write_text(out, json.dumps(_jsonable(report), indent=2, sort_keys=True) + "\n")
 
 
 def write_report(adata: AnnData, path: str | Path, *, summary: dict | None = None) -> Path:
@@ -386,8 +463,30 @@ def write_report(adata: AnnData, path: str | Path, *, summary: dict | None = Non
     n_ok = data.get("n_trust_ok")
     n_cells = data.get("n_cells")
     layer_name = escape(str(data.get("layer_out", "ambidose_denoised")))
+    verdict = data.get("verdict")
+    verdict_html = ""
+    if verdict:
+        v_reasons = data.get("verdict_reasons") or []
+        v_steps = data.get("verdict_next_steps") or []
+        reason_list = (
+            "<ul>" + "".join(f"<li>{escape(str(r))}</li>" for r in v_reasons) + "</ul>"
+            if v_reasons
+            else ""
+        )
+        step_list = (
+            "<p><strong>Next steps:</strong></p><ul>"
+            + "".join(f"<li>{escape(str(s))}</li>" for s in v_steps)
+            + "</ul>"
+            if v_steps
+            else ""
+        )
+        verdict_html = (
+            f"<p><strong>Overall QC verdict: {escape(str(verdict))}</strong></p>"
+            f"{reason_list}{step_list}"
+        )
     banner = (
-        "<p><strong>How to read ambient-fraction QC.</strong> "
+        verdict_html
+        + "<p><strong>How to read ambient-fraction QC.</strong> "
         f"Corrected counts are stored in <code>{layer_name}</code>. "
         "<code>ambidose_rho_trust</code> identifies cells where "
         "<code>ambidose_rho</code> should be interpreted cautiously. "
@@ -398,12 +497,31 @@ def write_report(adata: AnnData, path: str | Path, *, summary: dict | None = Non
             f"<p>Ambient fraction suitable for interpretation: "
             f"<strong>{n_ok}/{n_cells} cells</strong>. "
             f"Interpret with caution: {n_cells - n_ok} cells "
-            f"(too few informative genes: {data.get('n_trust_low_evidence', 0)}; "
+            f"(low empty-droplet χ evidence: {data.get('n_trust_chi_low_evidence', 0)}; "
+            f"too few informative genes: {data.get('n_trust_low_evidence', 0)}; "
             f"near upper limit: {data.get('n_trust_ceiling_risk', 0)}; "
             f"unresolved cell group: {data.get('n_trust_type_structure_risk', 0)}; "
             f"type-level estimate above cross-type evidence: {data.get('n_trust_level_risk', 0)}; "
             f"under-executed dose: {data.get('n_trust_under_execution', 0)}; "
             f"over-removal: {data.get('n_trust_over_removal', 0)}).</p>"
+        )
+    if data.get("sample_dose_unspent"):
+        trust_diag = data.get("diagnostics", {}).get("trust", {})
+        pred_u = trust_diag.get("predicted_removed_umi")
+        act_u = trust_diag.get("actual_removed_umi")
+        ratio_note = (
+            f" (removed {act_u:,.0f} of {pred_u:,.0f} predicted ambient UMIs)"
+            if isinstance(pred_u, (int, float)) and isinstance(act_u, (int, float)) and pred_u > 0
+            else ""
+        )
+        banner += (
+            "<p><strong>Sample-level dose unspent.</strong> "
+            f"Less than half of the predicted library-wide ambient dose was actually "
+            f"subtracted{ratio_note}. This typically happens when the estimated ambient "
+            "profile χ does not align well with counts in cells (for example, low empty-droplet "
+            "coverage, mixed libraries without <code>sample_key</code>, or over-estimated ρ). "
+            "Inspect per-type ρ, empty-droplet count, and top ambient genes before relying on "
+            "quantitative ambient fractions.</p>"
         )
     dependence = data.get("diagnostics", {}).get("type_sample_dependence", {})
     if dependence.get("n_samples", 1) > 1:
@@ -508,6 +626,4 @@ def write_report(adata: AnnData, path: str | Path, *, summary: dict | None = Non
         )
     document = f"""<!doctype html><html><head><meta charset="utf-8"><title>AmbiDose QC report</title><style>body{{font:15px system-ui;max-width:1100px;margin:2rem auto;padding:0 1rem}}table{{border-collapse:collapse}}th,td{{padding:.35rem .7rem;border:1px solid #ccc;text-align:left}}img{{max-width:100%}}pre{{background:#f5f5f5;padding:1rem;overflow:auto}}.banner{{background:#fff3cd;border:1px solid #ffc107;padding:1rem;margin:1rem 0}}</style></head><body><h1>AmbiDose QC report</h1><div class="banner">{banner}</div><table>{rows}</table><h2>Diagnostics</h2><img alt="AmbiDose summary plots" src="data:image/png;base64,{image}">{type_rows}{gene_rows}{background_matched_rows}<h2>Machine-readable summary</h2><pre>{payload}</pre></body></html>"""
     out = Path(path)
-    out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_text(document, encoding="utf-8")
-    return out
+    return _atomic_write_text(out, document, encoding="utf-8")

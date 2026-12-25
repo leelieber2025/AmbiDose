@@ -919,7 +919,7 @@ def test_denoise_raw_kwarg_keeps_multi_sample_chi():
 
     out = amdose.denoise(filtered, raw=raw.copy(), sample_key="sample")
     assert CHI_KEY in out.uns
-    assert out.uns[CHI_KEY].shape[0] == 2
+    assert out.uns[CHI_KEY].shape == (out.n_vars, 2)
 
 
 def test_denoise_report_kwarg_writes_html(tmp_path, monkeypatch):
@@ -1400,20 +1400,20 @@ def test_report_failure_preserves_completed_subtraction(monkeypatch, tmp_path):
         raise RuntimeError("report failed")
 
     monkeypatch.setattr("ambidose.reporting.write_report", fail_report)
-    with pytest.raises(RuntimeError, match="report failed"):
-        amdose.denoise(
-            adata,
-            cell_barcodes=cells,
-            type_key="cell_type",
-            sample_key=None,
-            report=tmp_path / "report.html",
-        )
+    amdose.denoise(
+        adata,
+        cell_barcodes=cells,
+        type_key="cell_type",
+        sample_key=None,
+        report=tmp_path / "report.html",
+    )
     run = adata.uns.get("ambidose", {})
     assert run["subtraction_completed"] is True
     assert run["core_completed"] is True
     assert run["completed"] is True
     assert run["postprocess_completed"] is True
     assert run["report_completed"] is False
+    assert "report failed" in run.get("report_error", "")
     ready = amdose.analysis_ready(adata)
     assert ready.n_obs > 0
     with pytest.raises(ValueError, match="already completed"):

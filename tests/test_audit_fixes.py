@@ -377,9 +377,11 @@ def test_read_cellbender_h5_vlen_bytes_and_droplet_latents(tmp_path):
 
 
 def test_inspect_input_generator_barcodes_and_jsonable_np_bool(tmp_path):
+    from ambidose.io import write_h5ad
+
     adata = make_toy(n_samples=1, n_cells=10, n_empty=20, seed=0)
     p = tmp_path / "raw.h5ad"
-    adata.write_h5ad(p)
+    write_h5ad(adata, p)
     bcs = (bc for bc in adata.obs_names[adata.obs["droplet"] == "cell"])
     rep = inspect_input(p, cell_barcodes=bcs)
     assert rep["n_whitelist_matched"] == 10

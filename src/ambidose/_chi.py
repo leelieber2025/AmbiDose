@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import numpy as np
-import pandas as pd
 from anndata import AnnData
 
 from ._dose import _empty_cloud_knee_umi
@@ -12,6 +11,8 @@ from ._shared import (
     DROPLET_KEY,
     SAMPLE_KEY_DEFAULT,
     _as_csr,
+    _build_chi_frame,
+    _chi_empty_umi_threshold,
     _nb2_phi_from_empty,
     _need,
     _profile,
@@ -19,6 +20,7 @@ from ._shared import (
     _require_raw_integer_counts,
     _sample_storage_id,
     _validated_sample_values,
+    get_logger,
 )
 
 
@@ -35,7 +37,7 @@ def estimate_chi(
 
     ``sample_key=None`` stores one library profile in ``adata.var[CHI_KEY]``.
     An explicit ``sample_key`` requires that obs column and stores a
-    sample-by-gene DataFrame in ``adata.uns[CHI_KEY]``, including when the
+    gene-by-sample DataFrame in ``adata.uns[CHI_KEY]``, including when the
     column contains only one sample label.
     """
     _reject_view(adata, "estimate_chi")
@@ -76,12 +78,25 @@ def estimate_chi(
             "empty_label": empty_label,
         }
         empty_idx = np.flatnonzero(empty)
+        total_empty_umi = float(n[empty].sum())
+        chi_umi_min = _chi_empty_umi_threshold(adata.n_vars)
+        if total_empty_umi < chi_umi_min:
+            get_logger().warning(
+                "ambidose: WARNING: empty-droplet pool has only %.0f total UMIs "
+                "(%d empty droplets, recommended >= %.0f UMIs); χ may be noisy "
+                "and ρ estimates will be flagged chi_low_evidence",
+                total_empty_umi,
+                int(empty.sum()),
+                chi_umi_min,
+            )
+        run.pop("chi_sample_keys", None)
         run["empty_umi"] = {
             _sample_storage_id(None): {
                 "sample": "",
                 "lam_e": float(n[empty].mean()),
                 "knee_umi": float(_empty_cloud_knee_umi(n, empty_idx)),
                 "n_empty": int(empty.sum()),
+                "total_umi": total_empty_umi,
                 "phi": _nb2_phi_from_empty(x_empty),
             }
         }
@@ -93,6 +108,7 @@ def estimate_chi(
     samples = _validated_sample_values(adata, sample_key)
     names: list[str] = []
     rows: list[np.ndarray] = []
+    chi_by_sample: dict[str, np.ndarray] = {}
     empty_umi: dict[str, dict] = {}
     n = np.asarray(x.sum(axis=1)).ravel().astype(np.float64)
     sample_arr = samples.to_numpy()
@@ -106,21 +122,38 @@ def estimate_chi(
                     "list that is a subset of those barcodes, not the filtered matrix alone.",
                 )
             )
-        names.append(str(name))
+        sname = str(name)
+        names.append(sname)
         x_empty = x[mask]
-        rows.append(_profile(x_empty, sample=str(name)))
+        prof = _profile(x_empty, sample=sname)
+        rows.append(prof)
+        chi_by_sample[sname] = prof
         empty_idx = np.flatnonzero(mask)
-        empty_umi[_sample_storage_id(str(name))] = {
-            "sample": str(name),
+        total_empty_umi = float(n[mask].sum())
+        chi_umi_min = _chi_empty_umi_threshold(adata.n_vars)
+        if total_empty_umi < chi_umi_min:
+            get_logger().warning(
+                "ambidose: WARNING: sample %r empty-droplet pool has only %.0f total UMIs "
+                "(%d empty droplets, recommended >= %.0f UMIs); χ may be noisy "
+                "and ρ estimates will be flagged chi_low_evidence",
+                sname,
+                total_empty_umi,
+                int(mask.sum()),
+                chi_umi_min,
+            )
+        empty_umi[_sample_storage_id(sname)] = {
+            "sample": sname,
             "lam_e": float(n[mask].mean()),
             "knee_umi": float(_empty_cloud_knee_umi(n, empty_idx)),
             "n_empty": int(mask.sum()),
+            "total_umi": total_empty_umi,
             "phi": _nb2_phi_from_empty(x_empty),
         }
     chi = np.vstack(rows)
     if CHI_KEY in adata.var.columns:
         del adata.var[CHI_KEY]
-    adata.uns[CHI_KEY] = pd.DataFrame(chi, index=names, columns=adata.var_names.astype(str))
+    chi_frame, sample_key_map = _build_chi_frame(chi_by_sample, adata.var_names)
+    adata.uns[CHI_KEY] = chi_frame
     run = dict(adata.uns.get("ambidose", {}))
     run["chi_provenance"] = {
         "sample_key": sample_key,
@@ -128,6 +161,10 @@ def estimate_chi(
         "droplet_key": droplet_key,
         "empty_label": empty_label,
     }
+    if sample_key_map:
+        run["chi_sample_keys"] = sample_key_map
+    else:
+        run.pop("chi_sample_keys", None)
     run["empty_umi"] = empty_umi
     adata.uns["ambidose"] = run
     return chi

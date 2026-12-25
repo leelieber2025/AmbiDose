@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import gzip
+import os
+import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -22,10 +24,16 @@ _RAW_FILTERED_PAIRS = [
 
 def list_10x_genomes(path: str | Path) -> list[str]:
     """Return Cell Ranger v2 genome groups, or ``[]`` for a v3 single matrix."""
-    with h5py.File(path, "r") as f:
-        if "matrix" in f:
-            return []
-        return [k for k, v in f.items() if isinstance(v, h5py.Group) and "barcodes" in v]
+    path = Path(path)
+    if not path.exists():
+        raise FileNotFoundError(f"path not found: {path}")
+    try:
+        with h5py.File(path, "r") as f:
+            if "matrix" in f:
+                return []
+            return [k for k, v in f.items() if isinstance(v, h5py.Group) and "barcodes" in v]
+    except OSError as exc:
+        raise ValueError(f"failed to read HDF5 file {path}: {exc}") from None
 
 
 def read_10x_h5(
@@ -43,24 +51,27 @@ def read_10x_h5(
 
     path = Path(path)
     genomes = list_10x_genomes(path)
-    if genome is not None or len(genomes) <= 1:
-        adata = sc.read_10x_h5(str(path), genome=genome, gex_only=gex_only)
-        if genome is not None:
-            adata.var["genome"] = genome
-        elif len(genomes) == 1:
-            adata.var["genome"] = genomes[0]
+    try:
+        if genome is not None or len(genomes) <= 1:
+            adata = sc.read_10x_h5(str(path), genome=genome, gex_only=gex_only)
+            if genome is not None:
+                adata.var["genome"] = genome
+            elif len(genomes) == 1:
+                adata.var["genome"] = genomes[0]
+            adata.var_names_make_unique()
+            return adata
+
+        ads = []
+        for g in genomes:
+            ad = sc.read_10x_h5(str(path), genome=g, gex_only=gex_only)
+            ad.var_names_make_unique()
+            ad.var["genome"] = g
+            ads.append(ad)
+        adata = concat(ads, axis=1, join="outer", merge="same", fill_value=0)
         adata.var_names_make_unique()
         return adata
-
-    ads = []
-    for g in genomes:
-        ad = sc.read_10x_h5(str(path), genome=g, gex_only=gex_only)
-        ad.var_names_make_unique()
-        ad.var["genome"] = g
-        ads.append(ad)
-    adata = concat(ads, axis=1, join="outer", merge="same", fill_value=0)
-    adata.var_names_make_unique()
-    return adata
+    except OSError as exc:
+        raise ValueError(f"failed to read HDF5 file {path}: {exc}") from None
 
 
 def _resolve_maybe_gz(path: Path) -> Path:
@@ -84,19 +95,24 @@ def _resolve_maybe_gz(path: Path) -> Path:
 def read_10x_barcodes(path: str | Path) -> list[str]:
     """Read barcodes from Cell Ranger TSV[.gz] or feature-matrix HDF5."""
     path = _resolve_maybe_gz(Path(path))
+    if not path.exists():
+        raise FileNotFoundError(f"path not found: {path}")
     if path.suffix == ".h5":
-        with h5py.File(path, "r") as f:
-            if "matrix" in f and "barcodes" in f["matrix"]:
-                values = f["matrix/barcodes"][:]
-            else:
-                blocks = [
-                    group["barcodes"][:]
-                    for group in f.values()
-                    if isinstance(group, h5py.Group) and "barcodes" in group
-                ]
-                if not blocks:
-                    raise ValueError(f"no Cell Ranger barcode dataset found in {path}")
-                values = np.concatenate(blocks)
+        try:
+            with h5py.File(path, "r") as f:
+                if "matrix" in f and "barcodes" in f["matrix"]:
+                    values = f["matrix/barcodes"][:]
+                else:
+                    blocks = [
+                        group["barcodes"][:]
+                        for group in f.values()
+                        if isinstance(group, h5py.Group) and "barcodes" in group
+                    ]
+                    if not blocks:
+                        raise ValueError(f"no Cell Ranger barcode dataset found in {path}")
+                    values = np.concatenate(blocks)
+        except OSError as exc:
+            raise ValueError(f"failed to read HDF5 file {path}: {exc}") from None
         return list(dict.fromkeys(v.decode() if isinstance(v, bytes) else str(v) for v in values))
     opener = gzip.open if path.suffix == ".gz" else open
     with opener(path, "rt") as f:
@@ -233,7 +249,7 @@ def sniff_input(path: str | Path) -> ResolvedInput:
         raise ValueError(f"unrecognized file type (expected .h5 or .h5ad): {path}")
 
     if not path.is_dir():
-        raise FileNotFoundError(path)
+        raise FileNotFoundError(f"path not found: {path}")
 
     if _has_mtx(path):
         return ResolvedInput(kind="mtx", raw=path, filtered_barcodes=find_filtered_barcodes(path))
@@ -278,16 +294,81 @@ def sniff_input(path: str | Path) -> ResolvedInput:
         under_outs = _sniff_sample_dir(outs_dir)
         if under_outs is not None:
             return under_outs
+        # Cell Ranger multi layout: outs/multi/count/raw_feature_bc_matrix[.h5]
+        multi_count = outs_dir / "multi" / "count"
+        if multi_count.is_dir():
+            under_multi = _sniff_sample_dir(multi_count)
+            if under_multi is not None:
+                per_sample = outs_dir / "per_sample_outs"
+                if per_sample.is_dir():
+                    sample_dirs = [d for d in sorted(per_sample.iterdir()) if d.is_dir()]
+                    if len(sample_dirs) == 1:
+                        c = sample_dirs[0] / "count"
+                        filt = _first_existing(
+                            c / "sample_filtered_feature_bc_matrix" / "barcodes.tsv",
+                            c / "sample_filtered_feature_bc_matrix.h5",
+                        )
+                        if filt is not None:
+                            under_multi.filtered_barcodes = filt
+                    elif len(sample_dirs) > 1:
+                        raise ValueError(
+                            f"{path} looks like a multi-sample Cell Ranger multi output "
+                            f"({len(sample_dirs)} samples under outs/per_sample_outs/); "
+                            "pass a --manifest TSV pairing outs/multi/count/raw_feature_bc_matrix "
+                            "with each sample's filtered barcodes"
+                        )
+                return under_multi
 
-    samples = find_10x_mtx_samples(path)
+    # Also recognize being pointed directly at outs/multi/count/
+    if path.name == "count" and path.parent.name == "multi":
+        direct_multi = _sniff_sample_dir(path)
+        if direct_multi is not None:
+            return direct_multi
+
+    samples = find_10x_samples(path)
     if samples:
         return ResolvedInput(kind="root", raw=path, samples=samples)
 
     raise ValueError(
         f"could not recognize a 10x dataset under {path} (looked for matrix.mtx[.gz], "
-        "raw_feature_bc_matrix[.h5], raw_gene_bc_matrices/<genome>, and multi-sample "
-        "subdirectories)"
+        "raw_feature_bc_matrix[.h5], raw_gene_bc_matrices/<genome>, Cell Ranger multi "
+        "outs/multi/count/, and multi-sample subdirectories; for custom layouts use --manifest)"
     )
+
+
+def find_10x_samples(root: str | Path) -> dict[str, Path]:
+    """Map sample name -> raw Cell Ranger mtx dir or .h5 file under ``root``.
+
+    Finds both MTX directories (via :func:`find_10x_mtx_samples`) and raw
+    ``.h5`` matrices (``<sample>/outs/raw_feature_bc_matrix.h5``,
+    ``<sample>/raw_feature_bc_matrix.h5``, ``<sample>/outs/raw_gene_bc_matrices.h5``,
+    or top-level ``<sample>_raw_feature_bc_matrix.h5``).
+    """
+    root = Path(root)
+    found: dict[str, Path] = find_10x_mtx_samples(root)
+    h5_patterns = [
+        ("*/outs/raw_feature_bc_matrix.h5", 2),
+        ("*/raw_feature_bc_matrix.h5", 1),
+        ("*/outs/raw_gene_bc_matrices.h5", 2),
+        ("*/raw_gene_bc_matrices.h5", 1),
+    ]
+    for pattern, depth in h5_patterns:
+        for h5 in sorted(root.glob(pattern)):
+            name = h5.parents[depth - 1].name
+            if depth == 1 and name == "outs":
+                continue
+            found.setdefault(name, h5)
+    # Also support flat directories of <sample>_raw_feature_bc_matrix.h5 files
+    for h5 in sorted(root.glob("*raw_feature_bc_matrix.h5")):
+        if not h5.is_file():
+            continue
+        stem = h5.stem
+        if stem == "raw_feature_bc_matrix":
+            continue
+        name = stem.replace("_raw_feature_bc_matrix", "").rstrip("_-")
+        if name:
+            found.setdefault(name, h5)
+    return found
 
 
 def find_10x_mtx_samples(root: str | Path) -> dict[str, Path]:
@@ -329,12 +410,14 @@ def find_10x_mtx_samples(root: str | Path) -> dict[str, Path]:
     return found
 
 
-def read_10x_mtx(path: str | Path, *, var_names: str = "gene_symbols") -> AnnData:
+def read_10x_mtx(
+    path: str | Path, *, var_names: str = "gene_symbols", gex_only: bool = True
+) -> AnnData:
     """Read a Cell Ranger ``matrix.mtx`` directory (``genes.tsv`` or ``features.tsv``)."""
     import scanpy as sc
 
     path = Path(path)
-    adata = sc.read_10x_mtx(str(path), var_names=var_names, make_unique=True)
+    adata = sc.read_10x_mtx(str(path), var_names=var_names, gex_only=gex_only, make_unique=True)
     adata.var_names_make_unique()
     genome = path.name
     if genome in {"GRCh38", "hg19", "hg38", "mm10", "GRCm38", "mm39"}:
@@ -342,11 +425,54 @@ def read_10x_mtx(path: str | Path, *, var_names: str = "gene_symbols") -> AnnDat
     return adata
 
 
+def check_writable_output(path: str | Path, *, is_dir: bool = False) -> None:
+    """Validate early that ``path`` can be written to before running a long job."""
+    target = Path(path)
+    if is_dir:
+        if target.exists() and not target.is_dir():
+            raise ValueError(f"output path exists and is not a directory: {target}")
+        target.mkdir(parents=True, exist_ok=True)
+        probe_dir = target
+    else:
+        if target.exists() and target.is_dir():
+            raise ValueError(f"output path is an existing directory, not a file: {target}")
+        target.parent.mkdir(parents=True, exist_ok=True)
+        probe_dir = target.parent
+    try:
+        fd, tmp = tempfile.mkstemp(prefix=".ambidose_write_test_", dir=str(probe_dir))
+        os.close(fd)
+        os.unlink(tmp)
+    except OSError as exc:
+        raise ValueError(f"output path is not writable ({target}): {exc}") from None
+
+
 def write_h5ad(adata: AnnData, path: str | Path, *, compression: str | None = "gzip") -> None:
-    """Write AnnData to ``.h5ad``."""
+    """Write AnnData atomically to ``.h5ad`` (temp file + rename)."""
+    import anndata as ad
+
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    adata.write_h5ad(str(path), compression=compression)
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent)
+    )
+    os.close(fd)
+    tmp_path = Path(tmp_name)
+    prev_nullable = getattr(ad.settings, "allow_write_nullable_strings", None)
+    try:
+        if prev_nullable is False:
+            ad.settings.allow_write_nullable_strings = True
+        adata.write_h5ad(str(tmp_path), compression=compression)
+        os.replace(tmp_path, path)
+    except BaseException:
+        if tmp_path.exists():
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+        raise
+    finally:
+        if prev_nullable is False:
+            ad.settings.allow_write_nullable_strings = prev_nullable
 
 
 def write_10x_mtx(
@@ -388,22 +514,58 @@ def write_10x_mtx(
     else:
         ftype = np.full(adata.n_vars, "Gene Expression", dtype=object)
 
+    def _atomic_write(target: Path, writer) -> None:
+        fd, tmp_name = tempfile.mkstemp(
+            prefix=f".{target.name}.", suffix=".tmp", dir=str(target.parent)
+        )
+        os.close(fd)
+        tmp_path = Path(tmp_name)
+        try:
+            writer(tmp_path)
+            os.replace(tmp_path, target)
+        except BaseException:
+            if tmp_path.exists():
+                try:
+                    tmp_path.unlink()
+                except OSError:
+                    pass
+            raise
+
     if version == 3:
-        with gzip.open(out / "matrix.mtx.gz", "wb") as f:
-            mmwrite(f, x, field="integer")
-        with gzip.open(out / "barcodes.tsv.gz", "wt") as f:
-            f.write("\n".join(adata.obs_names.astype(str)) + "\n")
-        with gzip.open(out / "features.tsv.gz", "wt") as f:
-            for gid, sym, kind in zip(gene_id, symbol, ftype, strict=True):
-                f.write(f"{gid}\t{sym}\t{kind}\n")
+        def _w_mtx_gz(p: Path) -> None:
+            with gzip.open(p, "wb") as f:
+                mmwrite(f, x, field="integer")
+
+        def _w_bc_gz(p: Path) -> None:
+            with gzip.open(p, "wt") as f:
+                f.write("\n".join(adata.obs_names.astype(str)) + "\n")
+
+        def _w_feat_gz(p: Path) -> None:
+            with gzip.open(p, "wt") as f:
+                for gid, sym, kind in zip(gene_id, symbol, ftype, strict=True):
+                    f.write(f"{gid}\t{sym}\t{kind}\n")
+
+        _atomic_write(out / "matrix.mtx.gz", _w_mtx_gz)
+        _atomic_write(out / "barcodes.tsv.gz", _w_bc_gz)
+        _atomic_write(out / "features.tsv.gz", _w_feat_gz)
     else:
-        mmwrite(out / "matrix.mtx", x, field="integer")
-        (out / "barcodes.tsv").write_text("\n".join(adata.obs_names.astype(str)) + "\n")
-        with (out / "genes.tsv").open("w") as f:
-            for gid, sym in zip(gene_id, symbol, strict=True):
-                f.write(f"{gid}\t{sym}\n")
+        _atomic_write(out / "matrix.mtx", lambda p: mmwrite(str(p), x, field="integer"))
+        _atomic_write(
+            out / "barcodes.tsv",
+            lambda p: p.write_text("\n".join(adata.obs_names.astype(str)) + "\n"),
+        )
+
+        def _w_genes(p: Path) -> None:
+            with p.open("w") as f:
+                for gid, sym in zip(gene_id, symbol, strict=True):
+                    f.write(f"{gid}\t{sym}\n")
+
+        _atomic_write(out / "genes.tsv", _w_genes)
     if sample_key is not None:
-        (out / "sample.tsv").write_text("\n".join(adata.obs[sample_key].astype(str)) + "\n")
+        _atomic_write(
+            out / "sample.tsv",
+            lambda p: p.write_text("\n".join(adata.obs[sample_key].astype(str)) + "\n"),
+        )
     return out
 
 
@@ -477,8 +639,8 @@ def read_manifest(path: str | Path) -> list[ManifestRow]:
         if bc is not None and not bc.is_absolute():
             bc = base / bc
         if not raw.exists():
-            raise FileNotFoundError(raw)
+            raise FileNotFoundError(f"path not found: {raw}")
         if bc is not None and not bc.exists():
-            raise FileNotFoundError(bc)
+            raise FileNotFoundError(f"path not found: {bc}")
         rows.append(ManifestRow(str(item.library), raw, bc))
     return rows
