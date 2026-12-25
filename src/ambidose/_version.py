@@ -4,7 +4,7 @@ from __future__ import annotations
 
 __all__ = ["__version__", "version", "version_tuple"]
 
-__version__ = "0.6.1"
+__version__ = "0.6.2"
 version = __version__
 
 _parts: list[int | str] = []

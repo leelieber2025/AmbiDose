@@ -110,9 +110,7 @@ def test_chi_low_evidence_flagged_for_sparse_empty_pool(caplog):
 def test_merged_multi_library_warns_on_suffixes_and_batch_col(caplog):
     adata = make_toy(n_samples=1, n_empty=40, n_cells=30, seed=12)
     n = adata.n_obs
-    adata.obs_names = [
-        f"BC{i}-1" if i < n // 2 else f"BC{i}-2" for i in range(n)
-    ]
+    adata.obs_names = [f"BC{i}-1" if i < n // 2 else f"BC{i}-2" for i in range(n)]
     adata.obs["batch"] = ["libA" if i < n // 2 else "libB" for i in range(n)]
     cells = adata.obs_names[adata.obs["droplet"].astype(str) == "cell"].tolist()
 
@@ -235,7 +233,9 @@ def test_multisample_chi_genes_by_samples_with_slashes_roundtrip(tmp_path):
     var_names = list(adata.var_names)
     var_names[0] = "GENE_A/B"
     adata.var_names = var_names
-    adata.obs["sample"] = adata.obs["sample"].astype(str).replace({"s0": "donor1/lane1", "s1": "donor2/lane2"})
+    adata.obs["sample"] = (
+        adata.obs["sample"].astype(str).replace({"s0": "donor1/lane1", "s1": "donor2/lane2"})
+    )
     cells = adata.obs_names[adata.obs["droplet"].astype(str) == "cell"].tolist()
 
     amdose.denoise(adata, cell_barcodes=cells, type_key="cell_type", sample_key="sample")
@@ -590,6 +590,147 @@ def test_level_risk_guardrail_clamps_when_fixed_and_mixture_contradict(monkeypat
     assert guardrail["enabled"] is True
     assert guardrail["n_clamped_groups"] == n_types
     assert abs(s_on["median_rho"] - true_rho) < 0.05
-    assert s_on["verdict"] == "PASS"
+    # Guardrail intervention must report WARN (not PASS) and explain why
+    assert s_on["verdict"] == "WARN"
+    assert any("level_risk guardrail" in r for r in s_on.get("verdict_reasons", []))
 
 
+def test_contingency_columns_sanitized_for_slash_sample_names(tmp_path):
+    adata = make_toy(n_samples=2, n_empty=40, n_cells=30, seed=51)
+    adata.obs["sample"] = (
+        adata.obs["sample"].astype(str).replace({"s0": "donor1/lane1", "s1": "donor2/lane2"})
+    )
+    cells = adata.obs_names[adata.obs["droplet"].astype(str) == "cell"].tolist()
+    amdose.denoise(adata, cell_barcodes=cells, type_key="cell_type", sample_key="sample")
+    dep = adata.uns["ambidose"]["type_sample_dependence"]
+    assert all("/" not in str(c) for c in dep["contingency"].columns)
+    assert "contingency_sample_keys" in dep
+    out_path = tmp_path / "slash_contingency.h5ad"
+    write_h5ad(adata, out_path)
+    assert out_path.is_file()
+
+
+def test_atomic_writes_preserve_umask_permissions(tmp_path):
+    import os
+    import stat
+
+    adata = make_toy(n_samples=1, n_empty=30, n_cells=20, seed=52)
+    cells = adata.obs_names[adata.obs["droplet"].astype(str) == "cell"].tolist()
+    amdose.denoise(adata, cell_barcodes=cells, type_key="cell_type", sample_key=None)
+    h5_path = tmp_path / "out.h5ad"
+    rep_path = tmp_path / "report.html"
+    write_h5ad(adata, h5_path)
+    write_report(adata, rep_path)
+    cur_umask = os.umask(0)
+    os.umask(cur_umask)
+    expected_mode = 0o666 & ~cur_umask
+    assert stat.S_IMODE(h5_path.stat().st_mode) == expected_mode
+    assert stat.S_IMODE(rep_path.stat().st_mode) == expected_mode
+
+
+def test_raw_kwarg_x_none_and_counts_layer_check_and_filtered_batch():
+    raw1 = make_toy(n_samples=1, n_empty=40, n_cells=30, seed=53)
+    raw2 = make_toy(n_samples=1, n_empty=40, n_cells=30, seed=54)
+    raw2.obs_names = raw1.obs_names.copy()
+    raw2.var_names = raw1.var_names.copy()
+    cells = raw1.obs_names[raw1.obs["droplet"].astype(str) == "cell"].tolist()
+
+    # adata.X = None with no counts layer works and records a WARN in verdict
+    filtered_none = AnnData(obs=raw1[cells].obs.copy(), var=raw1.var.copy())
+    filtered_none.obs["batch"] = ["b1" if i < len(cells) // 2 else "b2" for i in range(len(cells))]
+    out_none = amdose.denoise(filtered_none, raw=raw1.copy(), sample_key=None)
+    s_none = summarize(out_none)
+    assert s_none["verdict"] in ("WARN", "FAIL")
+    assert any("raw=" in r for r in s_none.get("verdict_reasons", []))
+    assert any("batch" in r for r in s_none.get("verdict_reasons", []))
+
+    # Normalized X with mismatched layers["counts"] must raise ValueError
+    filtered_norm = raw1[cells].copy()
+    filtered_norm.layers["counts"] = filtered_norm.X.copy()
+    filtered_norm.X = sparse.csr_matrix(np.log1p(filtered_norm.X.toarray().astype(np.float64)))
+    with pytest.raises(ValueError, match="count mismatch"):
+        amdose.denoise(filtered_norm, raw=raw2, sample_key=None)
+
+
+def test_donor_column_does_not_false_warn(caplog):
+    adata = make_toy(n_samples=1, n_empty=40, n_cells=30, seed=55)
+    adata.obs["donor"] = ["D1" if i < adata.n_obs // 2 else "D2" for i in range(adata.n_obs)]
+    cells = adata.obs_names[adata.obs["droplet"].astype(str) == "cell"].tolist()
+    with caplog.at_level(logging.WARNING, logger="ambidose"):
+        amdose.denoise(adata, cell_barcodes=cells, type_key="cell_type", sample_key=None)
+    assert not any("donor" in rec.message for rec in caplog.records)
+
+
+def test_cellranger_multi_multisample_advises_merging_barcodes(tmp_path):
+    multi = tmp_path / "cr_multi_2"
+    mc = multi / "outs" / "multi" / "count"
+    mc.mkdir(parents=True)
+    (mc / "raw_feature_bc_matrix.h5").touch()
+    for s in ("S1", "S2"):
+        (multi / "outs" / "per_sample_outs" / s / "count").mkdir(parents=True)
+    with pytest.raises(ValueError, match="merge"):
+        sniff_input(multi)
+
+
+def test_verdict_5pct_threshold_keeps_single_flagged_cell_pass():
+    from ambidose._denoise import _compute_verdict
+
+    verdict, reasons, _steps = _compute_verdict(
+        {
+            "ok": 1199,
+            "chi_low_evidence": 0,
+            "low_evidence": 1,
+            "ceiling_risk": 0,
+            "type_structure_risk": 0,
+            "level_risk": 0,
+            "under_execution": 0,
+            "over_removal": 0,
+        },
+        n_cell=1200,
+        sample_unspent=False,
+        input_warnings=[],
+    )
+    assert verdict == "PASS"
+    assert reasons == []
+
+
+def test_adt_before_gex_remaps_native_indices_and_summarize_excludes_adt():
+    adata = make_toy(n_samples=1, n_empty=50, n_cells=40, seed=56)
+    n_obs = adata.n_obs
+    n_adt = 5
+    rng = np.random.default_rng(56)
+    adt_counts = rng.poisson(500, size=(n_obs, n_adt)).astype(np.float64)
+    # Put ADT columns BEFORE Gene Expression columns!
+    X_full = sparse.hstack([sparse.csr_matrix(adt_counts), adata.X], format="csr")
+    var = pd.DataFrame(
+        {
+            "feature_types": ["Antibody Capture"] * n_adt + ["Gene Expression"] * adata.n_vars,
+        },
+        index=[f"ADT_{i}" for i in range(n_adt)] + list(adata.var_names),
+    )
+    mixed = AnnData(X=X_full, obs=adata.obs.copy(), var=var)
+    cells = mixed.obs_names[mixed.obs["droplet"].astype(str) == "cell"].tolist()
+
+    amdose.denoise(mixed, cell_barcodes=cells, type_key="cell_type", sample_key=None)
+    native_map = mixed.uns["ambidose"].get("native_genes_by_type", {})
+    for idxs in native_map.values():
+        assert all(int(i) >= n_adt for i in idxs)
+
+    # Compare summarize total_removed_fraction vs pure GEX run
+    pure = adata.copy()
+    amdose.denoise(pure, cell_barcodes=cells, type_key="cell_type", sample_key=None)
+    s_mixed = summarize(mixed)
+    s_pure = summarize(pure)
+    assert np.isclose(
+        s_mixed["total_removed_fraction"], s_pure["total_removed_fraction"], atol=1e-6
+    )
+    # Check version and params recorded in uns
+    assert mixed.uns["ambidose"]["version"] == amdose.__version__ == "0.6.2"
+    assert mixed.uns["ambidose"]["params"]["gex_only"] is True
+    assert mixed.uns["ambidose"]["params"]["clamp_level_risk"] is True
+
+
+def test_cli_help_lists_no_clamp_level_risk(capsys):
+    rc, _ = _run_cli(["denoise", "--help"])
+    assert rc == 0
+    assert "--no-clamp-level-risk" in capsys.readouterr().out

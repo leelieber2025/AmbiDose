@@ -312,10 +312,13 @@ def sniff_input(path: str | Path) -> ResolvedInput:
                             under_multi.filtered_barcodes = filt
                     elif len(sample_dirs) > 1:
                         raise ValueError(
-                            f"{path} looks like a multi-sample Cell Ranger multi output "
-                            f"({len(sample_dirs)} samples under outs/per_sample_outs/); "
-                            "pass a --manifest TSV pairing outs/multi/count/raw_feature_bc_matrix "
-                            "with each sample's filtered barcodes"
+                            f"{path} looks like a multiplexed Cell Ranger multi output "
+                            f"({len(sample_dirs)} samples under outs/per_sample_outs/) sharing "
+                            "one GEM well (outs/multi/count/raw_feature_bc_matrix). Because "
+                            "samples in the same GEM share one ambient profile χ, merge their "
+                            "per-sample filtered barcodes into a single whitelist and run as "
+                            "one library with --input outs/multi/count/raw_feature_bc_matrix "
+                            "--cell-barcodes <merged_barcodes.tsv>"
                         )
                 return under_multi
 
@@ -446,15 +449,23 @@ def check_writable_output(path: str | Path, *, is_dir: bool = False) -> None:
         raise ValueError(f"output path is not writable ({target}): {exc}") from None
 
 
+def _restore_default_permissions(path: Path) -> None:
+    """Apply standard file permissions (0o666 & ~umask) to a mkstemp file."""
+    current_umask = os.umask(0)
+    os.umask(current_umask)
+    try:
+        os.chmod(path, 0o666 & ~current_umask)
+    except OSError:
+        pass
+
+
 def write_h5ad(adata: AnnData, path: str | Path, *, compression: str | None = "gzip") -> None:
     """Write AnnData atomically to ``.h5ad`` (temp file + rename)."""
     import anndata as ad
 
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(
-        prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent)
-    )
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
     os.close(fd)
     tmp_path = Path(tmp_name)
     prev_nullable = getattr(ad.settings, "allow_write_nullable_strings", None)
@@ -462,6 +473,7 @@ def write_h5ad(adata: AnnData, path: str | Path, *, compression: str | None = "g
         if prev_nullable is False:
             ad.settings.allow_write_nullable_strings = True
         adata.write_h5ad(str(tmp_path), compression=compression)
+        _restore_default_permissions(tmp_path)
         os.replace(tmp_path, path)
     except BaseException:
         if tmp_path.exists():
@@ -522,6 +534,7 @@ def write_10x_mtx(
         tmp_path = Path(tmp_name)
         try:
             writer(tmp_path)
+            _restore_default_permissions(tmp_path)
             os.replace(tmp_path, target)
         except BaseException:
             if tmp_path.exists():
@@ -532,6 +545,7 @@ def write_10x_mtx(
             raise
 
     if version == 3:
+
         def _w_mtx_gz(p: Path) -> None:
             with gzip.open(p, "wb") as f:
                 mmwrite(f, x, field="integer")

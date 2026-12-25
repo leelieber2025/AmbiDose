@@ -171,6 +171,12 @@ def main(argv: list[str] | None = None) -> int:
         "auto-detect from usable host CPUs and available RAM)",
     )
     p_den.add_argument(
+        "--no-clamp-level-risk",
+        action="store_true",
+        help="disable the level_risk guardrail that smoothly clamps types whose "
+        "executed rho exceeds twice the cross-type reading",
+    )
+    p_den.add_argument(
         "--mark-doublets",
         action="store_true",
         help="flag predicted doublets among called cells (scanpy Scrublet) and, "
@@ -470,8 +476,7 @@ def _denoise_root(args: argparse.Namespace):
         index_unique="-",
     )
     chi_by_sample = {
-        k: v.reindex(adata.var_names.astype(str)).to_numpy(dtype=float)
-        for k, v in chi_map.items()
+        k: v.reindex(adata.var_names.astype(str)).to_numpy(dtype=float) for k, v in chi_map.items()
     }
     chi_frame, sample_key_map = _build_chi_frame(chi_by_sample, adata.var_names)
     adata.uns[CHI_KEY] = chi_frame
@@ -681,6 +686,7 @@ def _denoise(args: argparse.Namespace) -> int:
         type_key=args.type_key,
         typing_fast=not args.full_typing,
         n_jobs=args.n_jobs,
+        clamp_level_risk=not args.no_clamp_level_risk,
     )
     if args.mark_doublets:
         from .pp import CLUSTER_KEY as _CLUSTER_KEY

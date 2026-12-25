@@ -1231,8 +1231,15 @@ def estimate_dose_adaptive(
     adata.obs[DOSE_KEY] = executed
     adata.obs[RHO_KEY] = executed_rho
     clamped_groups: list[dict] = []
-    if clamp_level_risk and type_key is not None:
-        from ._level import cross_type_level_check
+    level_check_unverified = False
+    level_check_unverified_reason = ""
+    if type_key is not None:
+        from ._level import (
+            LEVEL_MIN_REFERENCES,
+            LEVEL_MIN_TYPE_CELLS,
+            LEVEL_RISK_RATIO,
+            cross_type_level_check,
+        )
 
         _risk, level_table = cross_type_level_check(
             adata,
@@ -1242,7 +1249,22 @@ def estimate_dose_adaptive(
             layer=layer,
             sample_key=sample_key,
         )
-        flagged_rows = [r for r in level_table if r.get("level_risk")]
+        if not level_table:
+            frac_dis = float(selection_summary.get("fraction_disagreement", 0.0))
+            med_gap = float(selection_summary.get("median_abs_rho_gap", 0.0))
+            med_fixed = float(selection_summary.get("median_fixed_rho", 0.0))
+            med_mix = float(selection_summary.get("median_mixture_rho", 0.0))
+            if frac_dis >= 0.5 and med_gap >= 0.15 and med_fixed > 2.0 * max(med_mix, 1e-4):
+                level_check_unverified = True
+                level_check_unverified_reason = (
+                    f"unable to verify ρ via cross-type check (fewer than "
+                    f"{LEVEL_MIN_REFERENCES + 1} types with >={LEVEL_MIN_TYPE_CELLS} cells), "
+                    f"while fixed (median ρ={med_fixed:.2f}) and mixture "
+                    f"(median ρ={med_mix:.2f}) estimates strongly disagree on "
+                    f"{100.0 * frac_dis:.0f}% of cells"
+                )
+                get_logger().warning("ambidose: WARNING: %s", level_check_unverified_reason)
+        flagged_rows = [r for r in level_table if r.get("level_risk")] if clamp_level_risk else []
         if flagged_rows:
             types_arr = _validated_type_values(adata, type_key).to_numpy()
             for row in flagged_rows:
@@ -1262,15 +1284,24 @@ def estimate_dose_adaptive(
                     )
                 if not mask_g.any():
                     continue
-                factor = min(reading / level, 1.0)
+                ratio_val = level / reading
+                # Smooth transition at LEVEL_RISK_RATIO (2.0): continuous at
+                # ratio == 2.0 (target_ratio == 2.0, zero cliff jump) and
+                # asymptotically approaches 1.0 * reading for severely inflated
+                # estimates (e.g. ratio=4.5 -> 1.08 * reading).
+                excess = max(ratio_val - 1.0, 1.0)
+                target_ratio = 1.0 + (LEVEL_RISK_RATIO - 1.0) / (excess * excess)
+                target_rho = reading * target_ratio
+                factor = min(target_rho / level, 1.0)
                 executed_rho[mask_g] = np.clip(executed_rho[mask_g] * factor, 0.0, 1.0)
                 executed[mask_g] = executed_rho[mask_g] * n[mask_g]
                 get_logger().warning(
                     "ambidose: WARNING: level_risk guardrail clamped type %r%s executed ρ "
-                    "from %.3f to cross-type reading %.3f (%d cells)",
+                    "from %.3f to %.3f (cross-type reading %.3f, %d cells)",
                     row_type,
                     f" (sample={row_sample!r})" if row_sample else "",
                     level,
+                    target_rho,
                     reading,
                     int(mask_g.sum()),
                 )
@@ -1280,7 +1311,8 @@ def estimate_dose_adaptive(
                         "type": row_type,
                         "n_cells": int(mask_g.sum()),
                         "original_rho": level,
-                        "clamped_rho": reading,
+                        "clamped_rho": target_rho,
+                        "cross_type_reading": reading,
                     }
                 )
             adata.obs[DOSE_KEY] = executed
@@ -1292,9 +1324,7 @@ def estimate_dose_adaptive(
                     selected_samples[sample_id]["d_median"] = float(
                         np.median(executed_rho[mask] * n[mask])
                     )
-                    selected_samples[sample_id]["rho_median"] = float(
-                        np.median(executed_rho[mask])
-                    )
+                    selected_samples[sample_id]["rho_median"] = float(np.median(executed_rho[mask]))
     uns = dict(adata.uns.get("ambidose", {}))
     uns["dose"] = {
         "evidence_mode": evidence_mode,
@@ -1305,9 +1335,9 @@ def estimate_dose_adaptive(
         "level_risk_guardrail": {
             "enabled": bool(clamp_level_risk),
             "n_clamped_groups": len(clamped_groups),
-            "clamped_groups": {
-                f"group_{i:06d}": rec for i, rec in enumerate(clamped_groups)
-            },
+            "clamped_groups": {f"group_{i:06d}": rec for i, rec in enumerate(clamped_groups)},
+            "unverified": level_check_unverified,
+            "unverified_reason": level_check_unverified_reason,
         },
         "q_scale": {
             "method": "identity",

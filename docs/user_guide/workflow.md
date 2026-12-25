@@ -48,7 +48,7 @@ dose estimates, or the cells retained by `analysis_ready()`.
 amdose.estimate_chi(adata, sample_key="sample")
 ```
 
-For a single sample, $\chi$ is stored in `adata.var["ambidose_chi"]`. For multiple samples it is a pandas DataFrame in `adata.uns["ambidose_chi"]`, indexed by sample and aligned to `var_names`.
+For a single sample, $\chi$ is stored in `adata.var["ambidose_chi"]`. For multiple samples it is a gene-by-sample pandas DataFrame in `adata.uns["ambidose_chi"]`, indexed by `var_names` with one column per sample (for fast HDF5 serialization; sample names containing `/` use an HDF5-safe key mapped in `uns["ambidose"]["chi_sample_keys"]`).
 
 Every sample needs at least `min_empty` empty droplets. AmbiDose does not borrow or pool $\chi$ across samples. If genes are subset later, the retained profile is aligned and renormalized before dose estimation or subtraction.
 

@@ -28,13 +28,17 @@ from .io import normalize_barcode, read_10x_barcodes, read_10x_h5, read_10x_mtx,
 def _atomic_write_text(path: Path, text: str, *, encoding: str = "utf-8") -> Path:
     """Write text atomically to ``path`` via a sibling temp file + os.replace."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(
-        prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent)
-    )
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
     os.close(fd)
     tmp_path = Path(tmp_name)
     try:
         tmp_path.write_text(text, encoding=encoding)
+        current_umask = os.umask(0)
+        os.umask(current_umask)
+        try:
+            os.chmod(tmp_path, 0o666 & ~current_umask)
+        except OSError:
+            pass
         os.replace(tmp_path, path)
     except BaseException:
         if tmp_path.exists():
@@ -173,8 +177,22 @@ def summarize(adata: AnnData, *, layer: str | None = None) -> dict:
             if sparse.issparse(adata.layers[layer])
             else sparse.csr_matrix(adata.layers[layer])
         )
-        raw_per_cell = np.asarray(raw.sum(axis=1)).ravel().astype(float)
-        den_per_cell = np.asarray(den.sum(axis=1)).ravel().astype(float)
+        # When gex_only excluded non-GEX features (e.g. ADT), measure RNA UMI
+        # removal and retention on Gene Expression features only so untouched
+        # protein counts do not dilute total_removed_fraction.
+        gex_col_mask = None
+        if (
+            isinstance(run, dict)
+            and run.get("gex_only_applied") is True
+            and "feature_types" in adata.var.columns
+        ):
+            ft_mask = (adata.var["feature_types"].astype(str) == "Gene Expression").to_numpy()
+            if ft_mask.any() and not ft_mask.all():
+                gex_col_mask = ft_mask
+        raw_eval = raw[:, gex_col_mask] if gex_col_mask is not None else raw
+        den_eval = den[:, gex_col_mask] if gex_col_mask is not None else den
+        raw_per_cell = np.asarray(raw_eval.sum(axis=1)).ravel().astype(float)
+        den_per_cell = np.asarray(den_eval.sum(axis=1)).ravel().astype(float)
         raw_total = float(raw_per_cell[is_cell].sum())
         removed = float(raw_total - float(den_per_cell[is_cell].sum()))
         removed_per_cell = raw_per_cell - den_per_cell
@@ -485,8 +503,7 @@ def write_report(adata: AnnData, path: str | Path, *, summary: dict | None = Non
             f"{reason_list}{step_list}"
         )
     banner = (
-        verdict_html
-        + "<p><strong>How to read ambient-fraction QC.</strong> "
+        verdict_html + "<p><strong>How to read ambient-fraction QC.</strong> "
         f"Corrected counts are stored in <code>{layer_name}</code>. "
         "<code>ambidose_rho_trust</code> identifies cells where "
         "<code>ambidose_rho</code> should be interpreted cautiously. "

@@ -67,25 +67,23 @@ from ._shared import (
 )
 from ._subtract import subtract
 from ._typing import _default_type_key, resolve_type_key
+from ._version import __version__
 
-_MULTI_LIBRARY_OBS_COLS = frozenset(
+_GEM_LIBRARY_OBS_COLS = frozenset(
     {
         "batch",
         "library",
         "library_id",
-        "sample",
-        "sample_id",
-        "orig.ident",
-        "donor",
         "gem_group",
         "lane",
     }
 )
 _BARCODE_SUFFIX_RE = re.compile(r"-(\d+)$")
+_VERDICT_WARN_CELL_FRACTION = 0.05
 
 
 def _warn_if_possible_multi_library(adata: AnnData, *, sample_key: str | None) -> list[str]:
-    """Warn when sample_key=None on an object that looks like merged libraries."""
+    """Warn when sample_key=None on an object that looks like merged GEM libraries."""
     if sample_key is not None:
         return []
     warnings_found: list[str] = []
@@ -103,14 +101,16 @@ def _warn_if_possible_multi_library(adata: AnnData, *, sample_key: str | None) -
         msg = (
             "multiple numeric barcode suffixes detected (e.g. "
             + ", ".join(f"-{s}" for s in sorted(suffixes)[:4])
-            + ") with sample_key=None; if multiple libraries were merged, pass sample_key=..."
+            + ") with sample_key=None; if these come from separate GEM wells/libraries, "
+            "pass sample_key=... (multiplexed samples in one GEM share one χ)"
         )
         get_logger().warning("ambidose: WARNING: %s", msg)
         warnings_found.append(msg)
-    # Check obs columns that typically identify batch/library
+    # Check obs columns that typically identify separate GEM libraries/batches
+    # (exclude donor/sample which frequently label multiplexed donors in a single GEM).
     candidate_cols: list[str] = []
     for col in adata.obs.columns:
-        if str(col).strip().lower() in _MULTI_LIBRARY_OBS_COLS:
+        if str(col).strip().lower() in _GEM_LIBRARY_OBS_COLS:
             try:
                 if int(adata.obs[col].nunique(dropna=True)) > 1:
                     candidate_cols.append(str(col))
@@ -119,7 +119,9 @@ def _warn_if_possible_multi_library(adata: AnnData, *, sample_key: str | None) -
     if candidate_cols:
         msg = (
             f"obs contains multi-valued library/batch column(s) {candidate_cols!r} "
-            "with sample_key=None; pass sample_key= to estimate χ and dose per library"
+            "with sample_key=None; if these represent separate GEM wells/libraries, "
+            "pass sample_key= to estimate χ and dose per library "
+            "(if multiplexed in a single GEM well, keep sample_key=None)"
         )
         get_logger().warning("ambidose: WARNING: %s", msg)
         warnings_found.append(msg)
@@ -310,12 +312,19 @@ def _write_rho_trust(
         TRUST_OVER_REMOVAL: int((cell_labels == TRUST_OVER_REMOVAL).sum()),
     }
     n_cells_int = int(is_cell.sum())
-    input_warnings = list(adata.uns.get("ambidose", {}).get("input_warnings", []))
+    stored_amb = adata.uns.get("ambidose", {})
+    input_warnings = list(stored_amb.get("input_warnings", []))
+    guardrail_meta = (
+        stored_amb.get("dose", {}).get("level_risk_guardrail", {})
+        if isinstance(stored_amb.get("dose"), dict)
+        else {}
+    )
     verdict, verdict_reasons, verdict_next_steps = _compute_verdict(
         counts,
         n_cell=n_cells_int,
         sample_unspent=sample_unspent,
         input_warnings=input_warnings,
+        guardrail_meta=guardrail_meta,
     )
     uns = dict(adata.uns.get("ambidose", {}))
     uns["droplet_key"] = droplet_key
@@ -348,10 +357,12 @@ def _compute_verdict(
     n_cell: int,
     sample_unspent: bool,
     input_warnings: list[str],
+    guardrail_meta: dict | None = None,
 ) -> tuple[str, list[str], list[str]]:
     """Return ``(verdict, reasons, next_steps)`` where verdict is PASS, WARN, or FAIL."""
     reasons: list[str] = []
     next_steps: list[str] = []
+    guardrail_meta = guardrail_meta or {}
     if n_cell == 0:
         return (
             "FAIL",
@@ -366,7 +377,10 @@ def _compute_verdict(
     n_under = counts.get(TRUST_UNDER_EXECUTION, 0)
     n_low = counts.get(TRUST_LOW_EVIDENCE, 0)
     n_type = counts.get(TRUST_TYPE, 0)
+    n_flagged = n_cell - n_ok
+    flagged_frac = n_flagged / n_cell
 
+    # Library-level / structural warnings always enter the verdict
     if n_chi_low:
         reasons.append(
             f"{n_chi_low:,}/{n_cell:,} cells flagged chi_low_evidence (empty-droplet pool had too few total UMIs)"
@@ -374,48 +388,82 @@ def _compute_verdict(
         next_steps.append(
             "pass the full raw Cell Ranger matrix (raw_feature_bc_matrix) with more empty droplets"
         )
-    if n_level:
+    n_clamped = int(guardrail_meta.get("n_clamped_groups", 0))
+    if n_clamped > 0:
+        clamped_dict = guardrail_meta.get("clamped_groups", {})
+        clamped_cells = sum(int(r.get("n_cells", 0)) for r in clamped_dict.values())
         reasons.append(
-            f"{n_level:,}/{n_cell:,} cells flagged level_risk (type-level ρ well above cross-type reading)"
+            f"level_risk guardrail clamped {n_clamped} type(s) ({clamped_cells:,} cells) "
+            "whose executed ρ exceeded twice the cross-type reading"
         )
         next_steps.append(
-            "inspect uns['ambidose']['trust']['level_check'] and compare fixed vs mixture ρ"
+            "inspect uns['ambidose']['dose']['level_risk_guardrail'] and compare fixed vs mixture ρ"
         )
-    if n_over:
-        reasons.append(
-            f"{n_over:,}/{n_cell:,} cells flagged over_removal (removed >105% of dose or >50% of cell UMIs)"
+    if guardrail_meta.get("unverified"):
+        unv_reason = str(
+            guardrail_meta.get("unverified_reason")
+            or "unable to verify ρ via cross-type check while fixed and mixture estimates disagree"
         )
+        reasons.append(unv_reason)
         next_steps.append(
-            "compare corrected counts with layers['raw_counts'] for affected cell types"
+            "inspect fixed vs mixture ρ in uns['ambidose']['dose']['selection'] and check marker retention"
         )
-    if n_ceil:
-        reasons.append(f"{n_ceil:,}/{n_cell:,} cells flagged ceiling_risk (ρ >= 0.95)")
-        next_steps.append("check whether low-UMI debris/empty droplets were included in cell_barcodes")
     if sample_unspent:
         reasons.append(
             "sample_dose_unspent: less than half of predicted library-wide ambient UMIs were removed"
         )
         next_steps.append(
-            "verify that empty-droplet χ matches the library and that merged libraries pass sample_key"
-        )
-    elif n_under:
-        reasons.append(
-            f"{n_under:,}/{n_cell:,} cells flagged under_execution (less than half of estimated dose removed)"
-        )
-    if n_low:
-        reasons.append(f"{n_low:,}/{n_cell:,} cells flagged low_evidence (too few informative genes)")
-    if n_type:
-        reasons.append(
-            f"{n_type:,}/{n_cell:,} cells flagged type_structure_risk (cell group too small or single-type)"
+            "verify that empty-droplet χ matches the library and that merged GEM libraries pass sample_key"
         )
     for w in input_warnings:
         reasons.append(w)
         if "sample_key" in w:
-            next_steps.append("re-run with sample_key= set to the library/batch column in obs")
+            next_steps.append(
+                "if cells come from separate GEM wells/libraries, re-run with sample_key= set to the library column"
+            )
+        if "raw=" in w:
+            next_steps.append("verify that raw= points to the exact same library as adata")
+
+    # Cell-level trust flags trigger WARN only when a meaningful fraction (>5%)
+    # of cells is affected, so 1 stray cell in 1,200 does not cause alert fatigue.
+    if flagged_frac > _VERDICT_WARN_CELL_FRACTION:
+        if n_level:
+            reasons.append(
+                f"{n_level:,}/{n_cell:,} cells flagged level_risk (type-level ρ well above cross-type reading)"
+            )
+            next_steps.append(
+                "inspect uns['ambidose']['trust']['level_check'] and compare fixed vs mixture ρ"
+            )
+        if n_over:
+            reasons.append(
+                f"{n_over:,}/{n_cell:,} cells flagged over_removal (removed >105% of dose or >50% of cell UMIs)"
+            )
+            next_steps.append(
+                "compare corrected counts with layers['raw_counts'] for affected cell types"
+            )
+        if n_ceil:
+            reasons.append(f"{n_ceil:,}/{n_cell:,} cells flagged ceiling_risk (ρ >= 0.95)")
+            next_steps.append(
+                "check whether low-UMI debris/empty droplets were included in cell_barcodes"
+            )
+        if n_under and not sample_unspent:
+            reasons.append(
+                f"{n_under:,}/{n_cell:,} cells flagged under_execution (less than half of estimated dose removed)"
+            )
+        if n_low:
+            reasons.append(
+                f"{n_low:,}/{n_cell:,} cells flagged low_evidence (too few informative genes)"
+            )
+        if n_type:
+            reasons.append(
+                f"{n_type:,}/{n_cell:,} cells flagged type_structure_risk (cell group too small or single-type)"
+            )
 
     severe_count = n_chi_low + n_level + n_over + n_ceil
     ok_frac = n_ok / n_cell
-    if (ok_frac < 0.5 and (severe_count >= 0.5 * n_cell or sample_unspent)) or n_ok == 0 and severe_count > 0:
+    if (ok_frac < 0.5 and (severe_count >= 0.5 * n_cell or sample_unspent)) or (
+        n_ok == 0 and severe_count > 0
+    ):
         verdict = "FAIL"
     elif reasons:
         verdict = "WARN"
@@ -629,9 +677,10 @@ def _denoise_onto_filtered(adata: AnnData, raw: str | Path | AnnData, **kwargs) 
             f"raw= requires every filtered feature to map to the raw pool; "
             f"{len(missing_features)}/{adata.n_vars} are missing"
         )
-    # Spot-check count agreement between filtered adata.X and raw_adata.X so
-    # passing a raw matrix from a different library with overlapping barcodes
-    # fails fast instead of silently corrupting counts.
+    # Spot-check count agreement between filtered adata (X or raw counts layer)
+    # and raw_adata.X so passing a raw matrix from a different library with
+    # overlapping barcodes fails fast instead of silently corrupting counts.
+    raw_mode_warnings: list[str] = _warn_if_possible_multi_library(adata, sample_key=sample_key)
     if adata.n_obs > 0 and adata.n_vars > 0:
         raw_obs_pos = {name: i for i, name in enumerate(raw_adata.obs_names.astype(str))}
         n_check = min(200, adata.n_obs)
@@ -643,24 +692,51 @@ def _denoise_onto_filtered(adata: AnnData, raw: str | Path | AnnData, **kwargs) 
         raw_col_idx = np.array(
             [feature_to_raw_pos[key] for key in filtered_features], dtype=np.int64
         )
-        sub_filt = _as_csr(adata.X)[check_idx]
-        filt_is_int, filt_reason = _check_raw_integer_counts(sub_filt)
-        if filt_is_int:
+        check_matrix = None
+        check_source = None
+        non_int_reason = None
+        if adata.X is not None:
+            sub_x = _as_csr(adata.X)[check_idx]
+            x_is_int, x_reason = _check_raw_integer_counts(sub_x)
+            if x_is_int:
+                check_matrix = sub_x
+                check_source = "adata.X"
+            else:
+                non_int_reason = x_reason
+        if check_matrix is None:
+            for lname in ("counts", "raw_counts", "raw"):
+                if lname in adata.layers and adata.layers[lname] is not None:
+                    sub_l = _as_csr(adata.layers[lname])[check_idx]
+                    l_is_int, _ = _check_raw_integer_counts(sub_l)
+                    if l_is_int:
+                        check_matrix = sub_l
+                        check_source = f"adata.layers[{lname!r}]"
+                        break
+        if check_matrix is not None:
             sub_raw = _as_csr(raw_adata.X)[raw_row_idx][:, raw_col_idx]
-            diff = (sub_filt.astype(np.float64) - sub_raw.astype(np.float64)).tocsr()
+            diff = (check_matrix.astype(np.float64) - sub_raw.astype(np.float64)).tocsr()
             if diff.data.size and bool(np.any(np.abs(diff.data) > 1e-6)):
                 raise ValueError(
-                    "raw= count mismatch: adata.X contains integer counts that do not "
+                    f"raw= count mismatch: {check_source} contains integer counts that do not "
                     "match the raw pool for matched barcodes; verify that raw= points "
                     "to the same library as adata"
                 )
         else:
-            get_logger().warning(
-                "ambidose: WARNING: adata.X does not contain raw integer counts (%s), "
-                "so count consistency with raw= could not be verified automatically; "
-                "ensure raw= is from the same library",
-                filt_reason,
+            why = (
+                "adata.X is None and no integer counts layer was found"
+                if adata.X is None
+                else f"adata.X does not contain raw integer counts ({non_int_reason}) and no integer counts layer was found"
             )
+            msg = (
+                f"{why}, so count consistency with raw= could not be verified automatically; "
+                "ensure raw= is from the same library"
+            )
+            get_logger().warning("ambidose: WARNING: %s", msg)
+            raw_mode_warnings.append(msg)
+    if raw_mode_warnings:
+        raw_uns = dict(raw_adata.uns.get("ambidose", {}))
+        raw_uns["_extra_input_warnings"] = raw_mode_warnings
+        raw_adata.uns["ambidose"] = raw_uns
     if sample_key is not None:
         raw_samples = _validated_sample_values(raw_adata, sample_key)
         matched_raw_samples = np.asarray(
@@ -747,9 +823,7 @@ def _denoise_onto_filtered(adata: AnnData, raw: str | Path | AnnData, **kwargs) 
     if CHI_KEY in cells.uns:
         sbg = _chi_frame_to_sample_by_gene(cells, cells.uns[CHI_KEY])
         sub_sbg = sbg.loc[:, cells_var_names].copy()
-        chi_by_sample = {
-            str(s): sub_sbg.loc[s].to_numpy(dtype=np.float64) for s in sub_sbg.index
-        }
+        chi_by_sample = {str(s): sub_sbg.loc[s].to_numpy(dtype=np.float64) for s in sub_sbg.index}
         chi_frame, sample_key_map = _build_chi_frame(chi_by_sample, out.var_names)
         out.uns[CHI_KEY] = chi_frame
         if sample_key_map:
@@ -891,8 +965,17 @@ def _denoise_gex_subset(
     else:
         sample_key_map = {}
     uns = copy.deepcopy(gex.uns.get("ambidose", {}))
+    # Remap native_genes_by_type indices from GEX-subset columns back to full adata columns.
+    native_map = uns.get("native_genes_by_type")
+    if isinstance(native_map, dict):
+        uns["native_genes_by_type"] = {
+            k: np.asarray(gex_idx[np.asarray(v, dtype=np.int64)], dtype=np.int64)
+            for k, v in native_map.items()
+        }
     uns["gex_only_applied"] = True
     uns["n_non_gex_excluded"] = int(non_gex_idx.size)
+    if isinstance(uns.get("params"), dict):
+        uns["params"]["gex_only"] = True
     if sample_key_map:
         uns["chi_sample_keys"] = sample_key_map
     adata.uns["ambidose"] = uns
@@ -1289,8 +1372,26 @@ def denoise(
                 )
             _validate_chi_frame(adata, sk)
     uns = dict(adata.uns.get("ambidose", {}))
+    uns["version"] = __version__
+    uns["params"] = {
+        "sample_key": sk,
+        "type_key": type_key,
+        "empty_umi_max": empty_umi_max,
+        "cell_calling": cell_calling,
+        "droplet_key": droplet_key,
+        "layer": layer,
+        "layer_out": layer_out,
+        "clip_negative": bool(clip_negative),
+        "evidence_mode": evidence_mode,
+        "cross_type_anchor": bool(cross_type_anchor),
+        "gex_only": bool(gex_only),
+        "clamp_level_risk": bool(clamp_level_risk),
+    }
     uns["sample_key"] = sk
-    input_warnings = _warn_if_possible_multi_library(adata, sample_key=sk)
+    extra_warnings = list(uns.pop("_extra_input_warnings", []))
+    input_warnings = list(
+        dict.fromkeys(extra_warnings + _warn_if_possible_multi_library(adata, sample_key=sk))
+    )
     if input_warnings:
         uns["input_warnings"] = input_warnings
     else:

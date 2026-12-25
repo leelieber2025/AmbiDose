@@ -4,6 +4,26 @@ All notable changes to this project are documented in this file.
 
 ## [Unreleased]
 
+## [0.6.2] - 2026-12-25
+
+### Fixed
+
+- Added a smooth `level_risk` guardrail (`clamp_level_risk=True` by default, disable with `clamp_level_risk=False` or CLI `--no-clamp-level-risk`) that continuously clamps types whose executed $\rho$ exceeds `2x` the cross-type reading toward the cross-type reading, logs a `WARNING`, and reports `WARN` in the overall verdict. When fewer than 5 eligible types ($\ge 60$ cells) exist while fixed and mixture estimates strongly disagree, `denoise()` warns that $\rho$ could not be verified via cross-type check.
+- `denoise(adata, raw=...)` now spot-checks count consistency between `adata.X` (or `layers['counts']`/`layers['raw_counts']`/`layers['raw']` when `X` is `None` or normalized) and the raw pool, raising `ValueError` on integer count mismatch and recording an input warning (into the verdict) when counts cannot be verified.
+- Added empty-droplet total-UMI evidence checks and the `chi_low_evidence` trust flag so sparse empty-droplet pools warn instead of reporting `ok`.
+- Added `WARNING` checks when `sample_key=None` on objects with multiple numeric barcode suffixes or multi-valued GEM/library columns (`batch`, `library`, `library_id`, `gem_group`, `lane`), including on the filtered object in `raw=` mode, with wording distinguishing separate GEMs from multiplexed donors in one GEM.
+- `denoise(..., gex_only=True)` (default) now excludes non-`Gene Expression` features (e.g. `Antibody Capture`) from $\chi$, dose, subtraction, and `summarize()` removal fractions while preserving non-GEX counts untouched and remapping `native_genes_by_type` indices back to the full matrix.
+- CLI `denoise` now writes output data before generating the HTML report/summary JSON, validates output writability up front, writes files atomically with standard umask permissions (avoiding `0600`), and degrades report failures to warnings without losing denoised results.
+- Multi-sample `uns['ambidose_chi']` is now stored as `genes x samples` (with HDF5-safe keys when sample names contain `/`, plus sanitized `contingency` columns in `_typing.py`), speeding up 36k-gene `.h5ad` I/O by >100x and preventing HDF5 path errors on `/` in gene or sample names.
+- `inspect_input()` now shares raw-integer count and full-whitelist validation with `denoise()`, rejecting partial whitelist matches and normalized matrices.
+- `get_logger()` preserves user-configured log levels and keeps propagation enabled without duplicate stderr output; added CLI `-q/--quiet` and `-v/--verbose` flags.
+- Improved CLI error handling for corrupt `.h5` files and missing paths, added `.h5` sample discovery to `--root`, and added Cell Ranger `multi` recognition with single-GEM barcode-merging guidance.
+
+### Changed
+
+- Added an overall `PASS` / `WARN` / `FAIL` QC verdict with reasons and next steps (triggering cell-flag `WARN` above a 5% flagged-cell threshold) and explicit `sample_dose_unspent` explanations in logs and HTML reports.
+- `denoise()` now records `uns['ambidose']['version']` and `uns['ambidose']['params']`.
+
 ## [0.6.1] - 2026-12-21
 
 ### Fixed

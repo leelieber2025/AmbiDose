@@ -266,6 +266,19 @@ def _type_sample_dependence(
             out=np.ones_like(row_totals),
             where=row_totals > 0,
         )
+        # Sanitize column names containing '/' so anndata >=0.13 HDF5 writers
+        # do not reject contingency DataFrame columns as nested HDF5 paths.
+        contingency_sample_keys: dict[str, str] = {}
+        safe_cols: list[str] = []
+        for col in table.columns:
+            col_str = str(col)
+            if "/" in col_str:
+                safe_key = _sample_storage_id(col_str)
+                contingency_sample_keys[safe_key] = col_str
+                safe_cols.append(safe_key)
+            else:
+                safe_cols.append(col_str)
+        table.columns = pd.Index(safe_cols)
         diag.update(
             n_samples=int(values.shape[1]),
             n_types=int(values.shape[0]),
@@ -276,6 +289,8 @@ def _type_sample_dependence(
             max_type_sample_fraction=float(concentration.max()) if concentration.size else 1.0,
             contingency=table,
         )
+        if contingency_sample_keys:
+            diag["contingency_sample_keys"] = contingency_sample_keys
     uns = dict(adata.uns.get("ambidose", {}))
     uns["type_sample_dependence"] = diag
     adata.uns["ambidose"] = uns
