@@ -4,11 +4,23 @@ All notable changes to this project are documented in this file.
 
 ## [Unreleased]
 
+## [0.6.3] - 2026-12-25
+
+### Changed
+
+- Lowered the default `level_risk` guardrail cap from `2.0x` to `1.5x` the cross-type reading based on `GSE218853` genotype validation (`level_risk_cap=1.5` by default; configurable via `level_risk_cap=` or CLI `--level-risk-cap`), with the trigger threshold and cap value unified to eliminate discontinuities.
+- Added a dedicated `level_capped` trust label in `obs['ambidose_rho_trust']` (and `n_trust_level_capped` in `summarize()` / HTML reports) so cells capped by the guardrail are no longer marked `ok`.
+
+### Fixed
+
+- Added `1e-9` floating-point tolerance to `cross_type_level_check` (`level > ratio * reading * (1 + 1e-9)`) so capped types sitting at the exact cap boundary do not randomly re-trigger `level_risk` / `FAIL`.
+- Small/rare types (`<60` cells) are now flagged in `unverified_small_types` only when their executed $\rho$ exceeds `level_risk_cap` times the peer median reading (avoiding false alarms on low $\rho$), and multiple unverified small types are summarized in a single verdict line while keeping full details in `uns`.
+
 ## [0.6.2] - 2026-12-25
 
 ### Changed
 
-- **Behavior change vs 0.6.1 (when `level_risk` triggers):** Added a monotonic `level_risk` guardrail (`clamp_level_risk=True`, `level_risk_cap=1.5` by default; configurable via `level_risk_cap=` or CLI `--level-risk-cap` / `--no-clamp-level-risk`) that caps types whose executed $\rho$ exceeds `level_risk_cap` times the cross-type reading at `level_risk_cap` times that reading (continuous, order-preserving, and with `1e-9` float tolerance), marks capped cells as `level_capped` in `obs['ambidose_rho_trust']`, logs a `WARNING`, and reports at least `WARN`. Libraries where the guardrail triggers will therefore produce lower, less over-subtracted counts than `0.6.1`. Per-sample checks also flag unverified samples ($<5$ eligible types with $\ge 60$ cells) and summarize elevated small/rare types ($<60$ cells) in a single verdict line.
+- **Behavior change vs 0.6.1 (when `level_risk` triggers):** Added a monotonic `level_risk` guardrail (`clamp_level_risk=True` by default; disable with `clamp_level_risk=False` or CLI `--no-clamp-level-risk`) that caps types whose executed $\rho$ exceeds `2x` the cross-type reading at `2x` that reading (continuous and order-preserving), logs a `WARNING`, and reports at least `WARN`. Libraries where `level_risk` triggers will therefore produce lower, less over-subtracted counts than `0.6.1`. Per-sample checks also flag unverified samples ($<5$ eligible types with $\ge 60$ cells) and unverified small/rare types ($<60$ cells).
 - Added an overall `PASS` / `WARN` / `FAIL` QC verdict with reasons and next steps (`WARN` above 5% for severe/model cell flags and above 20% for `under_execution`) and explicit `sample_dose_unspent` explanations in logs and HTML reports.
 - `denoise()` now records `uns['ambidose']['version']` and the full resolved parameter set in `uns['ambidose']['params']`.
 
