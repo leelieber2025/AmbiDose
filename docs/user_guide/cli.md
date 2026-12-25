@@ -27,7 +27,10 @@ All `denoise` options:
 | `--type-key` | Trusted broad grouping from outside AmbiDose; otherwise coarse Leiden per library. Not a cell-type atlas. |
 | `--full-typing` | Disable the large-library fast graph |
 | `--n-jobs` | Worker limit for typing and structure regression |
-| `--mark-doublets` | Scrublet and type-residual diagnostics on `raw_counts` |
+| `--no-clamp-level-risk` | Disable the default `level_risk` guardrail that caps types whose executed $\rho$ exceeds `2x` the cross-type reading |
+| `--mark-doublets` | Scrublet and type-residual diagnostics on `raw_counts` (restricted to `Gene Expression` features when ADT is present) |
+| `-q`, `--quiet` | Suppress informational progress logs (warnings and errors only) |
+| `-v`, `--verbose` | Enable debug logging |
 
 Example:
 

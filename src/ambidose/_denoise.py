@@ -80,6 +80,7 @@ _GEM_LIBRARY_OBS_COLS = frozenset(
 )
 _BARCODE_SUFFIX_RE = re.compile(r"-(\d+)$")
 _VERDICT_WARN_CELL_FRACTION = 0.05
+_VERDICT_WARN_UNDER_EXECUTION_FRACTION = 0.20
 
 
 def _warn_if_possible_multi_library(adata: AnnData, *, sample_key: str | None) -> list[str]:
@@ -378,7 +379,6 @@ def _compute_verdict(
     n_low = counts.get(TRUST_LOW_EVIDENCE, 0)
     n_type = counts.get(TRUST_TYPE, 0)
     n_flagged = n_cell - n_ok
-    flagged_frac = n_flagged / n_cell
 
     # Library-level / structural warnings always enter the verdict
     if n_chi_low:
@@ -400,11 +400,21 @@ def _compute_verdict(
             "inspect uns['ambidose']['dose']['level_risk_guardrail'] and compare fixed vs mixture ρ"
         )
     if guardrail_meta.get("unverified"):
-        unv_reason = str(
-            guardrail_meta.get("unverified_reason")
-            or "unable to verify ρ via cross-type check while fixed and mixture estimates disagree"
-        )
-        reasons.append(unv_reason)
+        unv_samples = guardrail_meta.get("unverified_samples", {})
+        unv_small = guardrail_meta.get("unverified_small_types", {})
+        if unv_samples or unv_small:
+            for rec in unv_samples.values():
+                if rec.get("reason"):
+                    reasons.append(str(rec["reason"]))
+            for rec in unv_small.values():
+                if rec.get("reason"):
+                    reasons.append(str(rec["reason"]))
+        else:
+            unv_reason = str(
+                guardrail_meta.get("unverified_reason")
+                or "unable to verify ρ via cross-type check while fixed and mixture estimates disagree"
+            )
+            reasons.append(unv_reason)
         next_steps.append(
             "inspect fixed vs mixture ρ in uns['ambidose']['dose']['selection'] and check marker retention"
         )
@@ -424,9 +434,11 @@ def _compute_verdict(
         if "raw=" in w:
             next_steps.append("verify that raw= points to the exact same library as adata")
 
-    # Cell-level trust flags trigger WARN only when a meaningful fraction (>5%)
-    # of cells is affected, so 1 stray cell in 1,200 does not cause alert fatigue.
-    if flagged_frac > _VERDICT_WARN_CELL_FRACTION:
+    # Cell-level trust flags trigger WARN only when a meaningful fraction of
+    # cells is affected (>5% for severe/model flags; >20% for under_execution,
+    # which commonly sits at 5-14% on normal libraries).
+    non_under_flagged = n_flagged - n_under
+    if non_under_flagged / n_cell > _VERDICT_WARN_CELL_FRACTION:
         if n_level:
             reasons.append(
                 f"{n_level:,}/{n_cell:,} cells flagged level_risk (type-level ρ well above cross-type reading)"
@@ -446,10 +458,6 @@ def _compute_verdict(
             next_steps.append(
                 "check whether low-UMI debris/empty droplets were included in cell_barcodes"
             )
-        if n_under and not sample_unspent:
-            reasons.append(
-                f"{n_under:,}/{n_cell:,} cells flagged under_execution (less than half of estimated dose removed)"
-            )
         if n_low:
             reasons.append(
                 f"{n_low:,}/{n_cell:,} cells flagged low_evidence (too few informative genes)"
@@ -458,6 +466,14 @@ def _compute_verdict(
             reasons.append(
                 f"{n_type:,}/{n_cell:,} cells flagged type_structure_risk (cell group too small or single-type)"
             )
+    if (
+        n_under
+        and not sample_unspent
+        and (n_under / n_cell) > _VERDICT_WARN_UNDER_EXECUTION_FRACTION
+    ):
+        reasons.append(
+            f"{n_under:,}/{n_cell:,} cells flagged under_execution (less than half of estimated dose removed)"
+        )
 
     severe_count = n_chi_low + n_level + n_over + n_ceil
     ok_frac = n_ok / n_cell
@@ -673,9 +689,23 @@ def _denoise_onto_filtered(adata: AnnData, raw: str | Path | AnnData, **kwargs) 
     feature_to_raw_pos = {key: i for i, key in enumerate(raw_features)}
     missing_features = [key for key in filtered_features if key not in feature_to_raw_pos]
     if missing_features:
+        adt_hint = ""
+        if "feature_types" in adata.var.columns:
+            ft_by_key = dict(
+                zip(filtered_features, adata.var["feature_types"].astype(str), strict=True)
+            )
+            missing_non_gex = {
+                ft_by_key[k] for k in missing_features if ft_by_key.get(k) != "Gene Expression"
+            }
+            if missing_non_gex:
+                adt_hint = (
+                    f" (missing features include non-'Gene Expression' types: "
+                    f"{sorted(missing_non_gex)}; subset adata to Gene Expression features "
+                    "first, e.g. adata = adata[:, adata.var['feature_types'] == 'Gene Expression'].copy())"
+                )
         raise ValueError(
             f"raw= requires every filtered feature to map to the raw pool; "
-            f"{len(missing_features)}/{adata.n_vars} are missing"
+            f"{len(missing_features)}/{adata.n_vars} are missing{adt_hint}"
         )
     # Spot-check count agreement between filtered adata (X or raw counts layer)
     # and raw_adata.X so passing a raw matrix from a different library with
@@ -843,7 +873,7 @@ def _rollback_unfinished_denoise(fn):
 
     @functools.wraps(fn)
     def wrapper(adata: AnnData, *args, **kwargs):
-        if adata.is_view:
+        if adata.is_view or getattr(adata, "isbacked", False):
             return fn(adata, *args, **kwargs)
         stored0 = adata.uns.get("ambidose", {})
         was_completed = isinstance(stored0, dict) and (
@@ -905,8 +935,6 @@ def _denoise_gex_subset(
     # Build full-width layers: denoised GEX + untouched original non-GEX
     orig_in = _as_csr(adata.layers[layer] if layer is not None else adata.X)
     gex_den = _as_csr(gex.layers[layer_out])
-    # Reassemble column order: map each column from gex_den or orig_in
-    full_den = sparse.lil_matrix(orig_in.shape, dtype=gex_den.dtype)
     # Use sparse column stacking via csc for speed and exactness
     gex_csc = gex_den.tocsc()
     orig_csc = orig_in.tocsc()
@@ -1058,6 +1086,7 @@ def denoise(
     ``n_jobs`` controls scanpy KNN/Leiden and structure-regression blocks
     (default: auto-detect from CPU affinity and available RAM). It also limits the Monte Carlo p-value step used by cell calling.
     """
+    _reject_view(adata, "denoise")
     stored_run = adata.uns.get("ambidose", {})
     if isinstance(stored_run, dict) and (
         stored_run.get("core_completed") is True or stored_run.get("completed") is True
@@ -1377,13 +1406,21 @@ def denoise(
         "sample_key": sk,
         "type_key": type_key,
         "empty_umi_max": empty_umi_max,
+        "expect_cells": expect_cells,
         "cell_calling": cell_calling,
+        "max_cells": max_cells,
         "droplet_key": droplet_key,
         "layer": layer,
         "layer_out": layer_out,
         "clip_negative": bool(clip_negative),
         "evidence_mode": evidence_mode,
         "cross_type_anchor": bool(cross_type_anchor),
+        "relax_hk_when_soup_like": bool(relax_hk_when_soup_like),
+        "cap_high_u_to_remaining": bool(cap_high_u_to_remaining),
+        "high_u_remaining_multiplier": float(high_u_remaining_multiplier),
+        "typing_fast": bool(typing_fast),
+        "n_jobs": resolved_n_jobs,
+        "doublet_exclude_q": doublet_exclude_q,
         "gex_only": bool(gex_only),
         "clamp_level_risk": bool(clamp_level_risk),
     }

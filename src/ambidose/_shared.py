@@ -160,14 +160,12 @@ class _StageProgress:
 
 
 def _reject_view(adata: AnnData, fname: str) -> None:
-    """Refuse to mutate an AnnData view in place (e.g. ``adata[mask]`` passed
-    without ``.copy()``): anndata silently converts the view to an actual
-    object on first write (``ImplicitModificationWarning``), which "works"
-    but means the caller's own object now aliases -- or, depending on the
-    slice, no longer aliases -- whatever they sliced from, a easy-to-miss
-    footgun for a library whose whole job is writing new obs/var/layers
-    columns onto its input.
-    """
+    """Refuse to mutate an AnnData view or backed-mode AnnData in place."""
+    if getattr(adata, "isbacked", False):
+        raise ValueError(
+            f"{fname}(adata) does not support backed-mode AnnData (read with backed='r'/'r+'); "
+            "load it into memory first with adata = adata.to_memory()"
+        )
     if getattr(adata, "is_view", False):
         raise ValueError(
             f"{fname}(adata) got a view (e.g. from `adata[mask]` without "

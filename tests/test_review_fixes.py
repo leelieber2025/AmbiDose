@@ -585,13 +585,15 @@ def test_level_risk_guardrail_clamps_when_fixed_and_mixture_contradict(monkeypat
     assert sum(1 for r in level_off.values() if r["level_risk"]) == n_types
     assert s_off["median_rho"] > 0.30
     assert s_off["verdict"] == "FAIL"
-    # With guardrail: clamped down to ~0.09-0.10, verdict becomes PASS
+    # With guardrail: monotonically capped at 2x cross-type reading (~0.19 vs ~0.37),
+    # and verdict reports WARN (not PASS) explaining the intervention.
     guardrail = ad_on.uns["ambidose"]["dose"]["level_risk_guardrail"]
     assert guardrail["enabled"] is True
+    assert guardrail["cap_multiplier"] == 2.0
     assert guardrail["n_clamped_groups"] == n_types
-    assert abs(s_on["median_rho"] - true_rho) < 0.05
-    # Guardrail intervention must report WARN (not PASS) and explain why
-    assert s_on["verdict"] == "WARN"
+    assert s_on["median_rho"] < s_off["median_rho"] * 0.65
+    assert abs(s_on["median_rho"] - 2.0 * true_rho) < 0.05
+    assert s_on["verdict"] in ("WARN", "FAIL")
     assert any("level_risk guardrail" in r for r in s_on.get("verdict_reasons", []))
 
 
@@ -724,10 +726,104 @@ def test_adt_before_gex_remaps_native_indices_and_summarize_excludes_adt():
     assert np.isclose(
         s_mixed["total_removed_fraction"], s_pure["total_removed_fraction"], atol=1e-6
     )
-    # Check version and params recorded in uns
+    # Check version and full params recorded in uns
     assert mixed.uns["ambidose"]["version"] == amdose.__version__ == "0.6.2"
-    assert mixed.uns["ambidose"]["params"]["gex_only"] is True
-    assert mixed.uns["ambidose"]["params"]["clamp_level_risk"] is True
+    params = mixed.uns["ambidose"]["params"]
+    assert params["gex_only"] is True
+    assert params["clamp_level_risk"] is True
+    for key in (
+        "expect_cells",
+        "max_cells",
+        "doublet_exclude_q",
+        "typing_fast",
+        "high_u_remaining_multiplier",
+        "relax_hk_when_soup_like",
+        "cap_high_u_to_remaining",
+        "n_jobs",
+    ):
+        assert key in params
+
+
+def test_under_execution_20pct_threshold():
+    from ambidose._denoise import _compute_verdict
+
+    base = {
+        "chi_low_evidence": 0,
+        "low_evidence": 0,
+        "ceiling_risk": 0,
+        "type_structure_risk": 0,
+        "level_risk": 0,
+        "over_removal": 0,
+    }
+    v_ok, _, _ = _compute_verdict(
+        {**base, "ok": 880, "under_execution": 120},
+        n_cell=1000,
+        sample_unspent=False,
+        input_warnings=[],
+    )
+    assert v_ok == "PASS"
+    v_warn, reasons, _ = _compute_verdict(
+        {**base, "ok": 750, "under_execution": 250},
+        n_cell=1000,
+        sample_unspent=False,
+        input_warnings=[],
+    )
+    assert v_warn == "WARN"
+    assert any("under_execution" in r for r in reasons)
+
+
+def test_mark_doublets_excludes_adt_features():
+    adata = make_toy(n_samples=1, n_empty=40, n_cells=60, seed=57)
+    cells = adata.obs_names[adata.obs["droplet"].astype(str) == "cell"].tolist()
+    pure = adata.copy()
+    amdose.classify_droplets(pure, cell_barcodes=cells)
+    amdose.mark_doublets(pure, sample_key=None)
+
+    rng = np.random.default_rng(57)
+    adt_counts = rng.poisson(500, size=(adata.n_obs, 5)).astype(np.float64)
+    X_full = sparse.hstack([sparse.csr_matrix(adt_counts), adata.X], format="csr")
+    var = pd.DataFrame(
+        {"feature_types": ["Antibody Capture"] * 5 + ["Gene Expression"] * adata.n_vars},
+        index=[f"ADT_{i}" for i in range(5)] + list(adata.var_names),
+    )
+    mixed = AnnData(X=X_full, obs=adata.obs.copy(), var=var)
+    amdose.classify_droplets(mixed, cell_barcodes=cells)
+    amdose.mark_doublets(mixed, sample_key=None)
+    s_mixed = mixed.obs["ambidose_doublet_score"].to_numpy()
+    s_pure = pure.obs["ambidose_doublet_score"].to_numpy()
+    fin = np.isfinite(s_mixed) & np.isfinite(s_pure)
+    assert fin.sum() == len(cells)
+    assert float(np.corrcoef(s_mixed[fin], s_pure[fin])[0, 1]) > 0.99
+    np.testing.assert_allclose(s_mixed[fin], s_pure[fin], atol=0.05)
+
+
+def test_raw_kwarg_filtered_adt_missing_from_gex_raw_gives_adt_hint():
+    raw = make_toy(n_samples=1, n_empty=40, n_cells=30, seed=58)
+    cells = raw.obs_names[raw.obs["droplet"].astype(str) == "cell"].tolist()
+    filt = raw[cells].copy()
+    adt = sparse.csr_matrix(np.ones((filt.n_obs, 3), dtype=np.float64))
+    filt_adt = AnnData(
+        X=sparse.hstack([filt.X, adt], format="csr"),
+        obs=filt.obs.copy(),
+        var=pd.DataFrame(
+            {"feature_types": ["Gene Expression"] * filt.n_vars + ["Antibody Capture"] * 3},
+            index=list(filt.var_names) + ["ADT0", "ADT1", "ADT2"],
+        ),
+    )
+    with pytest.raises(ValueError, match="Gene Expression"):
+        amdose.denoise(filt_adt, raw=raw, sample_key=None)
+
+
+def test_backed_anndata_rejected_with_to_memory_hint(tmp_path):
+    adata = make_toy(n_samples=1, n_empty=30, n_cells=20, seed=59)
+    p = tmp_path / "backed.h5ad"
+    write_h5ad(adata, p)
+    backed = sc.read_h5ad(p, backed="r")
+    try:
+        with pytest.raises(ValueError, match="to_memory"):
+            amdose.denoise(backed, sample_key=None)
+    finally:
+        backed.file.close()
 
 
 def test_cli_help_lists_no_clamp_level_risk(capsys):

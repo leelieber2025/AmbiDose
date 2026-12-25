@@ -1231,8 +1231,8 @@ def estimate_dose_adaptive(
     adata.obs[DOSE_KEY] = executed
     adata.obs[RHO_KEY] = executed_rho
     clamped_groups: list[dict] = []
-    level_check_unverified = False
-    level_check_unverified_reason = ""
+    unverified_samples: list[dict] = []
+    unverified_small_types: list[dict] = []
     if type_key is not None:
         from ._level import (
             LEVEL_MIN_REFERENCES,
@@ -1249,24 +1249,109 @@ def estimate_dose_adaptive(
             layer=layer,
             sample_key=sample_key,
         )
-        if not level_table:
-            frac_dis = float(selection_summary.get("fraction_disagreement", 0.0))
-            med_gap = float(selection_summary.get("median_abs_rho_gap", 0.0))
-            med_fixed = float(selection_summary.get("median_fixed_rho", 0.0))
-            med_mix = float(selection_summary.get("median_mixture_rho", 0.0))
-            if frac_dis >= 0.5 and med_gap >= 0.15 and med_fixed > 2.0 * max(med_mix, 1e-4):
-                level_check_unverified = True
-                level_check_unverified_reason = (
-                    f"unable to verify ρ via cross-type check (fewer than "
-                    f"{LEVEL_MIN_REFERENCES + 1} types with >={LEVEL_MIN_TYPE_CELLS} cells), "
-                    f"while fixed (median ρ={med_fixed:.2f}) and mixture "
-                    f"(median ρ={med_mix:.2f}) estimates strongly disagree on "
-                    f"{100.0 * frac_dis:.0f}% of cells"
+        types_arr = _validated_type_values(adata, type_key).to_numpy()
+        disagree_arr = (
+            adata.obs["ambidose_dose_disagreement"].to_numpy(dtype=bool)
+            if "ambidose_dose_disagreement" in adata.obs
+            else np.zeros(adata.n_obs, dtype=bool)
+        )
+        rho_gap_arr = (
+            adata.obs["ambidose_dose_rho_gap"].to_numpy(dtype=np.float64)
+            if "ambidose_dose_rho_gap" in adata.obs
+            else np.zeros(adata.n_obs, dtype=np.float64)
+        )
+        mix_rho_arr = (
+            adata.obs["ambidose_rho_mixture"].to_numpy(dtype=np.float64)
+            if "ambidose_rho_mixture" in adata.obs
+            else np.zeros(adata.n_obs, dtype=np.float64)
+        )
+        fixed_rho_arr = (
+            adata.obs["ambidose_rho_raw"].to_numpy(dtype=np.float64)
+            if "ambidose_rho_raw" in adata.obs
+            else selected_rho
+        )
+
+        # Check per sample: (a) samples with <5 eligible types + strong disagreement,
+        # and (b) small/rare types (<60 cells) inside otherwise-checked samples.
+        for sample in groups:
+            s_str = "" if sample is None else str(sample)
+            s_rows = [r for r in level_table if r["sample"] == s_str]
+            evaluated_types = {r["type"] for r in s_rows}
+            in_s = is_cell & (sample_of == sample)
+            if not in_s.any():
+                continue
+            if not evaluated_types:
+                frac_dis = float(disagree_arr[in_s].mean())
+                med_gap = float(np.median(rho_gap_arr[in_s]))
+                fin_fixed = fixed_rho_arr[in_s]
+                fin_fixed = fin_fixed[np.isfinite(fin_fixed)]
+                med_fixed = float(np.median(fin_fixed)) if fin_fixed.size else 0.0
+                med_mix = float(np.median(mix_rho_arr[in_s]))
+                if frac_dis >= 0.5 and med_gap >= 0.15 and med_fixed > 2.0 * max(med_mix, 1e-4):
+                    reason = (f"sample {s_str!r}: " if s_str else "") + (
+                        f"unable to verify ρ via cross-type check (fewer than "
+                        f"{LEVEL_MIN_REFERENCES + 1} types with >={LEVEL_MIN_TYPE_CELLS} cells), "
+                        f"while fixed (median ρ={med_fixed:.2f}) and mixture "
+                        f"(median ρ={med_mix:.2f}) estimates strongly disagree on "
+                        f"{100.0 * frac_dis:.0f}% of cells"
+                    )
+                    get_logger().warning("ambidose: WARNING: %s", reason)
+                    unverified_samples.append(
+                        {
+                            "sample": s_str,
+                            "n_cells": int(in_s.sum()),
+                            "fraction_disagreement": frac_dis,
+                            "median_fixed_rho": med_fixed,
+                            "median_mixture_rho": med_mix,
+                            "reason": reason,
+                        }
+                    )
+            else:
+                med_other_reading = float(
+                    np.median([float(r["cross_type_reading"]) for r in s_rows])
                 )
-                get_logger().warning("ambidose: WARNING: %s", level_check_unverified_reason)
+                for t in pd.unique(types_arr[in_s]):
+                    if t in EMPTY_TYPES or str(t) in evaluated_types:
+                        continue
+                    t_mask = in_s & (types_arr == t)
+                    n_t = int(t_mask.sum())
+                    if n_t == 0:
+                        continue
+                    t_exec_rho = float(executed[t_mask].sum() / max(float(n[t_mask].sum()), 1e-12))
+                    frac_dis_t = float(disagree_arr[t_mask].mean())
+                    med_gap_t = float(np.median(rho_gap_arr[t_mask]))
+                    fin_f = fixed_rho_arr[t_mask]
+                    fin_f = fin_f[np.isfinite(fin_f)]
+                    med_f = float(np.median(fin_f)) if fin_f.size else 0.0
+                    med_m = float(np.median(mix_rho_arr[t_mask]))
+                    strong_dis = (
+                        frac_dis_t >= 0.5 and med_gap_t >= 0.15 and med_f > 2.0 * max(med_m, 1e-4)
+                    )
+                    above_peers = (
+                        np.isfinite(med_other_reading)
+                        and med_other_reading > 0
+                        and t_exec_rho > LEVEL_RISK_RATIO * med_other_reading
+                    )
+                    if strong_dis or above_peers:
+                        reason = (
+                            f"small/rare type {str(t)!r}"
+                            + (f" (sample={s_str!r})" if s_str else "")
+                            + f" has only {n_t} cells (<{LEVEL_MIN_TYPE_CELLS}) and could not be "
+                            f"verified by cross-type check (executed ρ={t_exec_rho:.2f})"
+                        )
+                        get_logger().warning("ambidose: WARNING: %s", reason)
+                        unverified_small_types.append(
+                            {
+                                "sample": s_str,
+                                "type": str(t),
+                                "n_cells": n_t,
+                                "executed_rho": t_exec_rho,
+                                "reason": reason,
+                            }
+                        )
+
         flagged_rows = [r for r in level_table if r.get("level_risk")] if clamp_level_risk else []
         if flagged_rows:
-            types_arr = _validated_type_values(adata, type_key).to_numpy()
             for row in flagged_rows:
                 row_sample = row["sample"]
                 row_type = row["type"]
@@ -1284,24 +1369,21 @@ def estimate_dose_adaptive(
                     )
                 if not mask_g.any():
                     continue
-                ratio_val = level / reading
-                # Smooth transition at LEVEL_RISK_RATIO (2.0): continuous at
-                # ratio == 2.0 (target_ratio == 2.0, zero cliff jump) and
-                # asymptotically approaches 1.0 * reading for severely inflated
-                # estimates (e.g. ratio=4.5 -> 1.08 * reading).
-                excess = max(ratio_val - 1.0, 1.0)
-                target_ratio = 1.0 + (LEVEL_RISK_RATIO - 1.0) / (excess * excess)
-                target_rho = reading * target_ratio
+                # Monotonic, continuous cap at LEVEL_RISK_RATIO (2.0x) times
+                # the cross-type reading: preserves ordering between types and
+                # has zero discontinuity at ratio == 2.0.
+                target_rho = min(level, LEVEL_RISK_RATIO * reading)
                 factor = min(target_rho / level, 1.0)
                 executed_rho[mask_g] = np.clip(executed_rho[mask_g] * factor, 0.0, 1.0)
                 executed[mask_g] = executed_rho[mask_g] * n[mask_g]
                 get_logger().warning(
-                    "ambidose: WARNING: level_risk guardrail clamped type %r%s executed ρ "
-                    "from %.3f to %.3f (cross-type reading %.3f, %d cells)",
+                    "ambidose: WARNING: level_risk guardrail capped type %r%s executed ρ "
+                    "from %.3f to %.3f (%.1fx cross-type reading %.3f, %d cells)",
                     row_type,
                     f" (sample={row_sample!r})" if row_sample else "",
                     level,
                     target_rho,
+                    LEVEL_RISK_RATIO,
                     reading,
                     int(mask_g.sum()),
                 )
@@ -1325,6 +1407,10 @@ def estimate_dose_adaptive(
                         np.median(executed_rho[mask] * n[mask])
                     )
                     selected_samples[sample_id]["rho_median"] = float(np.median(executed_rho[mask]))
+    level_check_unverified = bool(unverified_samples or unverified_small_types)
+    unverified_reasons = [r["reason"] for r in unverified_samples] + [
+        r["reason"] for r in unverified_small_types
+    ]
     uns = dict(adata.uns.get("ambidose", {}))
     uns["dose"] = {
         "evidence_mode": evidence_mode,
@@ -1334,10 +1420,17 @@ def estimate_dose_adaptive(
         "samples": selected_samples,
         "level_risk_guardrail": {
             "enabled": bool(clamp_level_risk),
+            "cap_multiplier": float(LEVEL_RISK_RATIO) if type_key is not None else 2.0,
             "n_clamped_groups": len(clamped_groups),
             "clamped_groups": {f"group_{i:06d}": rec for i, rec in enumerate(clamped_groups)},
             "unverified": level_check_unverified,
-            "unverified_reason": level_check_unverified_reason,
+            "unverified_reason": "; ".join(unverified_reasons),
+            "unverified_samples": {
+                f"sample_{i:06d}": rec for i, rec in enumerate(unverified_samples)
+            },
+            "unverified_small_types": {
+                f"small_{i:06d}": rec for i, rec in enumerate(unverified_small_types)
+            },
         },
         "q_scale": {
             "method": "identity",

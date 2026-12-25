@@ -1033,6 +1033,17 @@ def mark_doublets(
     n_evaluated = 0
     status = "skipped_too_few_cells"
     source = adata.layers[layer] if layer is not None else adata.X
+    if "feature_types" in adata.var.columns:
+        ft = adata.var["feature_types"].astype(str)
+        is_gex = (ft == "Gene Expression").to_numpy()
+        if is_gex.any() and not is_gex.all():
+            source = _as_csr(source)[:, is_gex]
+            get_logger().info(
+                "ambidose: mark_doublets restricting Scrublet to %d Gene Expression features "
+                "(excluding %d non-GEX features)",
+                int(is_gex.sum()),
+                int((~is_gex).sum()),
+            )
     if sample_key is not None:
         sample_vals = _validated_sample_values(adata, sample_key).to_numpy()
         sample_masks = [is_cell & (sample_vals == s) for s in pd.unique(sample_vals[is_cell])]
