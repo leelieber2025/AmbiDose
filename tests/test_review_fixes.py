@@ -585,15 +585,18 @@ def test_level_risk_guardrail_clamps_when_fixed_and_mixture_contradict(monkeypat
     assert sum(1 for r in level_off.values() if r["level_risk"]) == n_types
     assert s_off["median_rho"] > 0.30
     assert s_off["verdict"] == "FAIL"
-    # With guardrail: monotonically capped at 2x cross-type reading (~0.19 vs ~0.37),
-    # and verdict reports WARN (not PASS) explaining the intervention.
+    # With guardrail: monotonically capped at default 1.5x cross-type reading (~0.14 vs ~0.37),
+    # zero float-boundary level_risk leakage, cells labeled level_capped (not ok), verdict is WARN.
     guardrail = ad_on.uns["ambidose"]["dose"]["level_risk_guardrail"]
     assert guardrail["enabled"] is True
-    assert guardrail["cap_multiplier"] == 2.0
+    assert guardrail["cap_multiplier"] == 1.5
     assert guardrail["n_clamped_groups"] == n_types
-    assert s_on["median_rho"] < s_off["median_rho"] * 0.65
-    assert abs(s_on["median_rho"] - 2.0 * true_rho) < 0.05
-    assert s_on["verdict"] in ("WARN", "FAIL")
+    assert s_on["n_trust_level_risk"] == 0
+    assert s_on["n_trust_level_capped"] > 0
+    assert s_on["n_trust_ok"] == 0
+    assert s_on["median_rho"] < s_off["median_rho"] * 0.5
+    assert abs(s_on["median_rho"] - 1.5 * true_rho) < 0.05
+    assert s_on["verdict"] == "WARN"
     assert any("level_risk guardrail" in r for r in s_on.get("verdict_reasons", []))
 
 
@@ -829,4 +832,25 @@ def test_backed_anndata_rejected_with_to_memory_hint(tmp_path):
 def test_cli_help_lists_no_clamp_level_risk(capsys):
     rc, _ = _run_cli(["denoise", "--help"])
     assert rc == 0
-    assert "--no-clamp-level-risk" in capsys.readouterr().out
+    out = capsys.readouterr().out
+    assert "--no-clamp-level-risk" in out
+    assert "--level-risk-cap" in out
+
+
+def test_small_types_merged_into_single_verdict_reason():
+    from ambidose._denoise import _compute_verdict
+
+    small = {
+        f"small_{i:06d}": {"sample": f"s{i % 4}", "type": f"T{i}", "n_cells": 25} for i in range(20)
+    }
+    verdict, reasons, _ = _compute_verdict(
+        {"ok": 1000},
+        n_cell=1000,
+        sample_unspent=False,
+        input_warnings=[],
+        guardrail_meta={"unverified": True, "unverified_small_types": small},
+    )
+    assert verdict == "WARN"
+    assert len(reasons) == 1
+    assert "20 small/rare type(s)" in reasons[0]
+    assert "4 sample(s)" in reasons[0]

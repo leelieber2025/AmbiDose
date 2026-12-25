@@ -171,10 +171,17 @@ def main(argv: list[str] | None = None) -> int:
         "auto-detect from usable host CPUs and available RAM)",
     )
     p_den.add_argument(
+        "--level-risk-cap",
+        type=float,
+        default=1.5,
+        help="cap ratio (executed rho / cross-type reading) for the level_risk "
+        "guardrail (default: 1.5; trigger threshold equals cap value)",
+    )
+    p_den.add_argument(
         "--no-clamp-level-risk",
         action="store_true",
-        help="disable the level_risk guardrail that smoothly clamps types whose "
-        "executed rho exceeds twice the cross-type reading",
+        help="disable the level_risk guardrail that monotonically caps types "
+        "whose executed rho exceeds --level-risk-cap times the cross-type reading",
     )
     p_den.add_argument(
         "--mark-doublets",
@@ -687,6 +694,7 @@ def _denoise(args: argparse.Namespace) -> int:
         typing_fast=not args.full_typing,
         n_jobs=args.n_jobs,
         clamp_level_risk=not args.no_clamp_level_risk,
+        level_risk_cap=args.level_risk_cap,
     )
     if args.mark_doublets:
         from .pp import CLUSTER_KEY as _CLUSTER_KEY

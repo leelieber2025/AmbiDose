@@ -41,6 +41,7 @@ LEVEL_MIN_MARKER_COUNT = 100.0
 LEVEL_MIN_TYPE_CELLS = 60
 LEVEL_MIN_REFERENCES = 4
 LEVEL_RISK_RATIO = 2.0
+LEVEL_RISK_CAP_DEFAULT = 1.5
 
 
 def _weighted_median(values: np.ndarray, weights: np.ndarray) -> float:
@@ -159,7 +160,7 @@ def cross_type_level_check(
             idx = d["idx"]
             reading = float(min(readings))
             level = float(dose[idx].sum() / max(float(n[idx].sum()), 1e-12))
-            at_risk = bool(reading > 0 and level > ratio * reading)
+            at_risk = bool(reading > 0 and level > ratio * reading * (1.0 + 1e-9))
             if at_risk:
                 risk[idx] = True
             table.append(

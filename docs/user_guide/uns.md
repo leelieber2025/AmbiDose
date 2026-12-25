@@ -14,7 +14,7 @@
 | `n_tiny_protected_cells` | `subtract` | Cells in groups smaller than the minimum type size. Extra-clear is skipped. |
 | `removal` | `subtract` | How much of the stored dose was actually removed, including execution-ratio percentiles. |
 | `dose` | `estimate_dose_adaptive` | Which dose estimator ran, per-sample `lam_e`, `q`, `rho_median`, and `level_risk_guardrail` (`enabled`, `cap_multiplier`, `n_clamped_groups`, `clamped_groups`, `unverified`, `unverified_samples`, `unverified_small_types`). |
-| `trust` | `denoise` | Per-cell trust counts (including `chi_low_evidence`), `sample_dose_unspent`, `level_check`, and overall `verdict` (`PASS`/`WARN`/`FAIL`) with `verdict_reasons` and `verdict_next_steps`. |
+| `trust` | `denoise` | Per-cell trust counts (including `level_capped` and `chi_low_evidence`), `sample_dose_unspent`, `level_check`, and overall `verdict` (`PASS`/`WARN`/`FAIL`) with `verdict_reasons` and `verdict_next_steps`. |
 | `gex_only_applied`, `n_non_gex_excluded` | `denoise` | Present when non-`Gene Expression` features (e.g. ADT) were excluded from ambient estimation and preserved untouched. |
 | `input_warnings` | `denoise` | Present when input checks emitted warnings (e.g. suspected merged GEM libraries without `sample_key`, or unverified `raw=` counts). |
 | `cell_calling` | `denoise` | Method and how many barcodes were called, when AmbiDose called cells itself. |

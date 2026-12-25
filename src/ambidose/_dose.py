@@ -1123,6 +1123,7 @@ def estimate_dose_adaptive(
     evidence_mode: str = "exposure",
     doublet_exclude_q: float | None = None,
     clamp_level_risk: bool = True,
+    level_risk_cap: float | None = None,
 ) -> np.ndarray:
     """Select fixed dose on agreement and a mixture-based dose on disagreement.
 
@@ -1233,14 +1234,22 @@ def estimate_dose_adaptive(
     clamped_groups: list[dict] = []
     unverified_samples: list[dict] = []
     unverified_small_types: list[dict] = []
-    if type_key is not None:
-        from ._level import (
-            LEVEL_MIN_REFERENCES,
-            LEVEL_MIN_TYPE_CELLS,
-            LEVEL_RISK_RATIO,
-            cross_type_level_check,
-        )
+    from ._level import (
+        LEVEL_MIN_REFERENCES,
+        LEVEL_MIN_TYPE_CELLS,
+        LEVEL_RISK_CAP_DEFAULT,
+        LEVEL_RISK_RATIO,
+        cross_type_level_check,
+    )
 
+    if level_risk_cap is not None and (not np.isfinite(level_risk_cap) or level_risk_cap <= 0):
+        raise ValueError("level_risk_cap must be a positive finite number or None")
+    effective_cap = (
+        float(LEVEL_RISK_CAP_DEFAULT if level_risk_cap is None else level_risk_cap)
+        if clamp_level_risk
+        else float(LEVEL_RISK_RATIO if level_risk_cap is None else level_risk_cap)
+    )
+    if type_key is not None:
         _risk, level_table = cross_type_level_check(
             adata,
             type_key=type_key,
@@ -1248,6 +1257,7 @@ def estimate_dose_adaptive(
             cell_label=cell_label,
             layer=layer,
             sample_key=sample_key,
+            ratio=effective_cap,
         )
         types_arr = _validated_type_values(adata, type_key).to_numpy()
         disagree_arr = (
@@ -1318,26 +1328,20 @@ def estimate_dose_adaptive(
                     if n_t == 0:
                         continue
                     t_exec_rho = float(executed[t_mask].sum() / max(float(n[t_mask].sum()), 1e-12))
-                    frac_dis_t = float(disagree_arr[t_mask].mean())
-                    med_gap_t = float(np.median(rho_gap_arr[t_mask]))
-                    fin_f = fixed_rho_arr[t_mask]
-                    fin_f = fin_f[np.isfinite(fin_f)]
-                    med_f = float(np.median(fin_f)) if fin_f.size else 0.0
-                    med_m = float(np.median(mix_rho_arr[t_mask]))
-                    strong_dis = (
-                        frac_dis_t >= 0.5 and med_gap_t >= 0.15 and med_f > 2.0 * max(med_m, 1e-4)
-                    )
+                    # Only flag small/rare types when executed rho is clearly elevated
+                    # relative to peer types in the same sample (avoid false alarms on low rho).
                     above_peers = (
                         np.isfinite(med_other_reading)
                         and med_other_reading > 0
-                        and t_exec_rho > LEVEL_RISK_RATIO * med_other_reading
+                        and t_exec_rho > effective_cap * med_other_reading * (1.0 + 1e-9)
                     )
-                    if strong_dis or above_peers:
+                    if above_peers:
                         reason = (
                             f"small/rare type {str(t)!r}"
                             + (f" (sample={s_str!r})" if s_str else "")
                             + f" has only {n_t} cells (<{LEVEL_MIN_TYPE_CELLS}) and could not be "
-                            f"verified by cross-type check (executed ρ={t_exec_rho:.2f})"
+                            f"verified by cross-type check (executed ρ={t_exec_rho:.2f}, "
+                            f"peer median reading={med_other_reading:.2f})"
                         )
                         get_logger().warning("ambidose: WARNING: %s", reason)
                         unverified_small_types.append(
@@ -1346,6 +1350,7 @@ def estimate_dose_adaptive(
                                 "type": str(t),
                                 "n_cells": n_t,
                                 "executed_rho": t_exec_rho,
+                                "peer_median_reading": med_other_reading,
                                 "reason": reason,
                             }
                         )
@@ -1369,21 +1374,20 @@ def estimate_dose_adaptive(
                     )
                 if not mask_g.any():
                     continue
-                # Monotonic, continuous cap at LEVEL_RISK_RATIO (2.0x) times
-                # the cross-type reading: preserves ordering between types and
-                # has zero discontinuity at ratio == 2.0.
-                target_rho = min(level, LEVEL_RISK_RATIO * reading)
+                # Monotonic, continuous cap at effective_cap * reading:
+                # trigger threshold and cap value are identical (zero discontinuity).
+                target_rho = min(level, effective_cap * reading)
                 factor = min(target_rho / level, 1.0)
                 executed_rho[mask_g] = np.clip(executed_rho[mask_g] * factor, 0.0, 1.0)
                 executed[mask_g] = executed_rho[mask_g] * n[mask_g]
                 get_logger().warning(
                     "ambidose: WARNING: level_risk guardrail capped type %r%s executed ρ "
-                    "from %.3f to %.3f (%.1fx cross-type reading %.3f, %d cells)",
+                    "from %.3f to %.3f (%.2fx cross-type reading %.3f, %d cells)",
                     row_type,
                     f" (sample={row_sample!r})" if row_sample else "",
                     level,
                     target_rho,
-                    LEVEL_RISK_RATIO,
+                    effective_cap,
                     reading,
                     int(mask_g.sum()),
                 )
@@ -1420,7 +1424,7 @@ def estimate_dose_adaptive(
         "samples": selected_samples,
         "level_risk_guardrail": {
             "enabled": bool(clamp_level_risk),
-            "cap_multiplier": float(LEVEL_RISK_RATIO) if type_key is not None else 2.0,
+            "cap_multiplier": float(effective_cap),
             "n_clamped_groups": len(clamped_groups),
             "clamped_groups": {f"group_{i:06d}": rec for i, rec in enumerate(clamped_groups)},
             "unverified": level_check_unverified,

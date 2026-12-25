@@ -37,6 +37,7 @@ from ._shared import (
     TRUST_CEILING,
     TRUST_CHI_LOW_EVIDENCE,
     TRUST_LEVEL,
+    TRUST_LEVEL_CAPPED,
     TRUST_LOW_EVIDENCE,
     TRUST_NOT_CELL,
     TRUST_OK,
@@ -232,8 +233,18 @@ def _write_rho_trust(
             if tot is not None and float(tot) < chi_umi_min:
                 chi_low_evidence[is_cell] = True
     level_risk = np.zeros(n, dtype=bool)
+    level_capped = np.zeros(n, dtype=bool)
     level_table: list[dict] = []
+    stored_amb0 = adata.uns.get("ambidose", {})
+    guardrail_meta0 = (
+        stored_amb0.get("dose", {}).get("level_risk_guardrail", {})
+        if isinstance(stored_amb0.get("dose"), dict)
+        else {}
+    )
     if type_key is not None:
+        from ._level import LEVEL_RISK_RATIO
+
+        check_ratio = float(guardrail_meta0.get("cap_multiplier", LEVEL_RISK_RATIO))
         level_risk, level_table = cross_type_level_check(
             adata,
             type_key=type_key,
@@ -241,7 +252,24 @@ def _write_rho_trust(
             cell_label=cell_label,
             layer=layer,
             sample_key=sample_key,
+            ratio=check_ratio,
         )
+        clamped_dict = guardrail_meta0.get("clamped_groups", {})
+        if isinstance(clamped_dict, dict) and clamped_dict and type_key in adata.obs.columns:
+            types_str = _validated_type_values(adata, type_key).astype(str).to_numpy()
+            sample_str = (
+                _validated_sample_values(adata, sample_key).astype(str).to_numpy()
+                if sample_key is not None and sample_key in adata.obs.columns
+                else None
+            )
+            for rec in clamped_dict.values():
+                rec_type = str(rec.get("type", ""))
+                rec_sample = str(rec.get("sample", ""))
+                if sample_str is None:
+                    mask_c = is_cell & (types_str == rec_type)
+                else:
+                    mask_c = is_cell & (sample_str == rec_sample) & (types_str == rec_type)
+                level_capped[mask_c] = True
     low = fallback | (n_genes < MIN_GENES)
     ceiling = rho >= 0.95
     under_execution = np.zeros(n, dtype=bool)
@@ -279,7 +307,9 @@ def _write_rho_trust(
     adata.obs["ambidose_trust_chi_low_evidence"] = is_cell & chi_low_evidence
     adata.obs["ambidose_trust_type_structure"] = is_cell & structure
     adata.obs["ambidose_trust_level_risk"] = is_cell & level_risk
+    adata.obs["ambidose_trust_level_capped"] = is_cell & level_capped
     labels[is_cell] = TRUST_OK
+    labels[is_cell & level_capped] = TRUST_LEVEL_CAPPED
     labels[is_cell & chi_low_evidence] = TRUST_CHI_LOW_EVIDENCE
     labels[is_cell & level_risk] = TRUST_LEVEL
     labels[is_cell & structure] = TRUST_TYPE
@@ -291,6 +321,7 @@ def _write_rho_trust(
         labels,
         categories=[
             TRUST_OK,
+            TRUST_LEVEL_CAPPED,
             TRUST_CHI_LOW_EVIDENCE,
             TRUST_LOW_EVIDENCE,
             TRUST_CEILING,
@@ -304,6 +335,7 @@ def _write_rho_trust(
     cell_labels = labels[is_cell]
     counts = {
         TRUST_OK: int((cell_labels == TRUST_OK).sum()),
+        TRUST_LEVEL_CAPPED: int((cell_labels == TRUST_LEVEL_CAPPED).sum()),
         TRUST_CHI_LOW_EVIDENCE: int((cell_labels == TRUST_CHI_LOW_EVIDENCE).sum()),
         TRUST_LOW_EVIDENCE: int((cell_labels == TRUST_LOW_EVIDENCE).sum()),
         TRUST_CEILING: int((cell_labels == TRUST_CEILING).sum()),
@@ -371,6 +403,7 @@ def _compute_verdict(
             ["verify cell_barcodes / cell_calling settings and raw input matrix"],
         )
     n_ok = counts.get(TRUST_OK, 0)
+    n_level_capped = counts.get(TRUST_LEVEL_CAPPED, 0)
     n_chi_low = counts.get(TRUST_CHI_LOW_EVIDENCE, 0)
     n_level = counts.get(TRUST_LEVEL, 0)
     n_over = counts.get(TRUST_OVER_REMOVAL, 0)
@@ -392,9 +425,10 @@ def _compute_verdict(
     if n_clamped > 0:
         clamped_dict = guardrail_meta.get("clamped_groups", {})
         clamped_cells = sum(int(r.get("n_cells", 0)) for r in clamped_dict.values())
+        cap_mult = guardrail_meta.get("cap_multiplier", 1.5)
         reasons.append(
-            f"level_risk guardrail clamped {n_clamped} type(s) ({clamped_cells:,} cells) "
-            "whose executed ρ exceeded twice the cross-type reading"
+            f"level_risk guardrail capped {n_clamped} type(s) ({clamped_cells:,} cells) "
+            f"at {float(cap_mult):.2g}x the cross-type reading"
         )
         next_steps.append(
             "inspect uns['ambidose']['dose']['level_risk_guardrail'] and compare fixed vs mixture ρ"
@@ -406,9 +440,17 @@ def _compute_verdict(
             for rec in unv_samples.values():
                 if rec.get("reason"):
                     reasons.append(str(rec["reason"]))
-            for rec in unv_small.values():
-                if rec.get("reason"):
-                    reasons.append(str(rec["reason"]))
+            if unv_small:
+                n_small = len(unv_small)
+                small_samples = sorted(
+                    {str(rec.get("sample", "")) for rec in unv_small.values() if rec.get("sample")}
+                )
+                sample_note = f" across {len(small_samples)} sample(s)" if small_samples else ""
+                reasons.append(
+                    f"{n_small} small/rare type(s) (<60 cells){sample_note} with elevated ρ "
+                    "could not be verified by cross-type check; see "
+                    "uns['ambidose']['dose']['level_risk_guardrail']['unverified_small_types']"
+                )
         else:
             unv_reason = str(
                 guardrail_meta.get("unverified_reason")
@@ -436,8 +478,9 @@ def _compute_verdict(
 
     # Cell-level trust flags trigger WARN only when a meaningful fraction of
     # cells is affected (>5% for severe/model flags; >20% for under_execution,
-    # which commonly sits at 5-14% on normal libraries).
-    non_under_flagged = n_flagged - n_under
+    # which commonly sits at 5-14% on normal libraries). level_capped is already
+    # reported above via n_clamped > 0.
+    non_under_flagged = n_flagged - n_under - n_level_capped
     if non_under_flagged / n_cell > _VERDICT_WARN_CELL_FRACTION:
         if n_level:
             reasons.append(
@@ -525,6 +568,7 @@ _INTERNAL_DENOISE_OBS = (
     "ambidose_trust_chi_low_evidence",
     "ambidose_trust_type_structure",
     "ambidose_trust_level_risk",
+    "ambidose_trust_level_capped",
 )
 
 
@@ -581,6 +625,7 @@ def _print_denoise_summary(
         flagged_pct,
     )
     reasons = (
+        (TRUST_LEVEL_CAPPED, "dose capped by level_risk guardrail"),
         (TRUST_CHI_LOW_EVIDENCE, "empty-droplet pool had too few UMIs for reliable χ"),
         (TRUST_LOW_EVIDENCE, "too few informative genes"),
         (TRUST_CEILING, "estimate near the upper limit"),
@@ -1037,6 +1082,7 @@ def denoise(
     doublet_exclude_q: float | None = None,
     gex_only: bool = True,
     clamp_level_risk: bool = True,
+    level_risk_cap: float | None = None,
 ) -> AnnData:
     """Recommended entry: classify (if needed), estimate χ, dose, subtract.
 
@@ -1175,6 +1221,7 @@ def denoise(
             report=report,
             gex_only=gex_only,
             clamp_level_risk=clamp_level_risk,
+            level_risk_cap=level_risk_cap,
         )
     if gex_only and "feature_types" in adata.var.columns:
         ft = adata.var["feature_types"].astype(str)
@@ -1219,6 +1266,7 @@ def denoise(
                 report=report,
                 doublet_exclude_q=doublet_exclude_q,
                 clamp_level_risk=clamp_level_risk,
+                level_risk_cap=level_risk_cap,
             )
     input_matrix = adata.layers[layer] if layer is not None else adata.X
     if "raw_counts" in adata.layers and not _same_matrix(adata.layers["raw_counts"], input_matrix):
@@ -1423,6 +1471,7 @@ def denoise(
         "doublet_exclude_q": doublet_exclude_q,
         "gex_only": bool(gex_only),
         "clamp_level_risk": bool(clamp_level_risk),
+        "level_risk_cap": level_risk_cap,
     }
     uns["sample_key"] = sk
     extra_warnings = list(uns.pop("_extra_input_warnings", []))
@@ -1475,6 +1524,7 @@ def denoise(
             evidence_mode=evidence_mode,
             doublet_exclude_q=doublet_exclude_q,
             clamp_level_risk=clamp_level_risk,
+            level_risk_cap=level_risk_cap,
         )
     with _StageProgress("subtracting ambient counts"):
         subtract(
