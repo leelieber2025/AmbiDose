@@ -11,19 +11,13 @@ from anndata import AnnData
 
 from ._budget import (
     CEILING_CROSS_TYPE_GATE,
-    ENRICH_STRENGTH,
-    _ambient_slope_support,
-    _analytic_anchor_cell_weights,
-    _apply_dose_enrichment,
+    NATIVE_PROTECTION_DEFAULT,
     _cap_take_to_remaining,
-    _confidence_weighted_take,
     _expand_take_to_cells,
+    _expected_share_nonu_subtract,
     _integerize_corrected,
-    _migrate_unspent_rank1,
-    _pre_enrich_sat_mask,
     _revoke_u_with_expressing_subset,
     _selected_data_positions,
-    _soup_first_chi,
 )
 from ._dose import (
     _empty_cloud_knee_umi,
@@ -121,6 +115,7 @@ def subtract(
     relax_hk_when_soup_like: bool = False,
     cap_high_u_to_remaining: bool = True,
     high_u_remaining_multiplier: float = 1.0,
+    native_protection: float = NATIVE_PROTECTION_DEFAULT,
     n_jobs: int | None = None,
     doublet_exclude_q: float | None = None,
 ) -> AnnData:
@@ -137,6 +132,8 @@ def subtract(
     _validate_output_layer(layer=layer, layer_out=layer_out)
     if high_u_remaining_multiplier < 0 or not np.isfinite(high_u_remaining_multiplier):
         raise ValueError("high_u_remaining_multiplier must be finite and nonnegative")
+    if not np.isfinite(native_protection) or not 0.0 <= float(native_protection) <= 1.0:
+        raise ValueError("native_protection must be finite and between 0 and 1")
     _reject_view(adata, "subtract")
     if clip_negative:
         _require_raw_integer_counts(adata, layer=layer, fname="subtract")
@@ -330,6 +327,9 @@ def subtract(
                 for t in type_means
                 if mean_indices_s.get(t) is not None and mean_indices_s[t].size
             }
+            type_profs_s = {
+                t: type_means[t] / max(float(type_means[t].sum()), 1e-12) for t in type_means
+            }
             dominant_masks = _strip_ambient_level_owners(dominant_masks, type_means, n_bar_s, chi)
             sample_n_meta = int(n_meta_s)
             ceiling_gate_s: dict[str, np.ndarray] | None = None
@@ -377,9 +377,7 @@ def subtract(
                 n_sum = float(n_idx.sum())
                 rho_t = float(d_sum / n_sum) if n_sum > 0 else 0.0
                 y_cl = np.asarray(x[idx].sum(axis=0)).ravel().astype(np.float64)
-                leftover_cap = None
                 rank1_budget = d_sum
-                anchor_u = np.zeros(adata.n_vars, dtype=bool)
                 fits_empty = False
                 n_bar_t = float(n_idx.mean()) if idx.size else 0.0
                 if t in EMPTY_TYPES:
@@ -419,7 +417,6 @@ def subtract(
                         is_u, is_p, native_confidence, r_t = _type_masks(
                             x, n, chi, idx, **mask_kw, collision_exception=False
                         )
-                    anchor_u = is_u.copy()
                     mean_t = y_cl / float(idx.size)
                     is_u = is_u & _soup_u_mask(
                         mean_t,
@@ -432,21 +429,28 @@ def subtract(
                         apply_rt_and_collision=True,
                         rho_t=rho_t,
                     )
+                    # Strong other-type exclusive marker rescue: if another type
+                    # expresses gene g at >=15x this type's normalized profile and
+                    # mean_t is compatible with <=2.5*rho_t*n_bar*chi, keep it in
+                    # is_u even if rho_t was underestimated (e.g. K=2 barnyard) or
+                    # empty-droplet chi underestimated that gene.
+                    if t in type_profs_s and len(type_profs_s) >= 2:
+                        other_max_p = np.max(
+                            [type_profs_s[u] for u in type_profs_s if u != t], axis=0
+                        )
+                        exp_amb = min(2.5 * max(rho_t, 0.0), 1.0) * n_bar_t * chi
+                        strong_other = (
+                            (~exclude)
+                            & (chi >= min_chi)
+                            & (other_max_p >= 15.0 * np.maximum(type_profs_s[t], 1e-12))
+                            & (
+                                mean_t
+                                <= exp_amb + 2.0 * np.sqrt(np.maximum(exp_amb, 0.0) / idx.size)
+                            )
+                        )
+                        is_u = is_u | strong_other
                     is_u = _revoke_u_with_expressing_subset(x, idx, n, chi, is_u)
                     is_u = _revoke_u_if_rt_winner(is_u, t, type_means, n_bar_s, chi)
-                    # leftover_cap is unused rank-1 under unique-argmax ownership.
-                    exclude_sw = (
-                        dominant_masks_sw.get(t, np.zeros(adata.n_vars, dtype=bool))
-                        | mt_mask
-                        | extra_mask
-                        | native_everywhere
-                    )
-                    is_u_sw, _is_p_sw, conf_sw, _r_t_sw = _type_masks(
-                        x, n, chi, idx, **{**mask_kw, "exclude": exclude_sw}
-                    )
-                    take_sw = _confidence_weighted_take(y_cl, chi, d_sum, conf_sw, None)
-                    take_sw = np.where(is_u_sw, 0.0, take_sw)
-                    leftover_cap = max(0.0, d_sum - float(np.sum(take_sw)))
                     other_u = np.zeros(adata.n_vars, dtype=bool)
                     for t2, mask_t2 in dominant_masks.items():
                         if t2 != t:
@@ -497,14 +501,14 @@ def subtract(
                                     }
                                 )
                         is_u = np.zeros(adata.n_vars, dtype=bool)
-                        leftover_cap = 0.0
                         sample_empty_skip += int(idx.size)
                 d_idx = d_v[idx]
-                # Rank-1 along χ; extra-clear of unexpressed unowned genes follows.
-                # Layer 1 (fits_empty): skip extra-clear, capped rank-1, U wiped.
-                # Layer 2 (soup just above the empty-cloud knee, ≤3× ceiling):
-                # SoupX-like χ take. Layer 3 (more soup): full native-χ protection.
-                # Skip still uses mean empty; the knee is only this gate.
+                # U-first conservative hybrid subtraction:
+                # 1) Extra-clear unexpressed unowned genes (is_u) first, bounded
+                #    by per-cell dose (when cap_high_u_to_remaining is True).
+                # 2) Subtract non-U genes from remaining budget by expected share
+                #    with unbiased within-type heterogeneity protection, conservative
+                #    native protection, and a strict per-(type, gene) D_t*chi_g cap.
                 is_tiny = (t not in EMPTY_TYPES) and (idx.size < MIN_TYPE_CELLS)
                 protect_scale = (
                     0.0
@@ -515,87 +519,37 @@ def subtract(
                 )
                 if protect_scale == 0.0 and not fits_empty:
                     sample_layer2 += int(idx.size)
-                chi_take = (
-                    _soup_first_chi(chi, native_confidence, is_u)
-                    if protect_scale == 0.0 and not fits_empty
-                    else chi
-                )
-                take_rank1 = _confidence_weighted_take(
-                    y_cl,
-                    chi_take,
-                    rank1_budget,
-                    native_confidence,
-                    None,
-                    protect_scale=protect_scale,
-                )
-                take_rank1 = np.where(is_u, 0.0, take_rank1)
-                if (not fits_empty) and is_u.any() and protect_scale < 1.0:
-                    u_chi = np.minimum(y_cl, rank1_budget * chi_take)
-                    take_rank1 = np.where(is_u, (1.0 - protect_scale) * u_chi, take_rank1)
-                ambient_support = _ambient_slope_support(x, idx, n, chi, d_idx)
-                take_rank1 = _migrate_unspent_rank1(
-                    take_rank1,
-                    y_cl,
-                    chi,
-                    d_sum,
-                    is_p,
-                    is_u,
-                    r_t,
-                    leftover_cap=leftover_cap,
-                    native_confidence=native_confidence,
-                    ambient_support=ambient_support,
-                )
-                native_cell_weights, anchor_weight_meta = _analytic_anchor_cell_weights(
-                    x, idx, n, chi, anchor_u, d_idx
-                )
-                take_rank1_native = np.where(is_p, take_rank1, 0.0)
-                take_rank1_ambient = np.where(is_p, 0.0, take_rank1)
-                take_u = np.where(is_u, y_cl, 0.0)
-                sat_ambient = _pre_enrich_sat_mask(take_rank1_ambient, y_cl)
-                take_rank1_ambient = _apply_dose_enrichment(
-                    x,
-                    idx,
-                    take_rank1_ambient,
-                    d_v,
-                    n,
-                    strength=ENRICH_STRENGTH,
-                    renormalize=True,
-                    observed=y_cl,
-                )
                 row_before = np.asarray(x[idx].sum(axis=1)).ravel()
-                _expand_take_to_cells(
-                    x,
-                    idx,
-                    take_rank1_ambient,
-                    d_idx,
-                    data_positions=data_positions,
-                    cell_keys=obs_keys[idx],
-                    sat_mask=sat_ambient,
-                    gene_names=gene_keys,
-                )
-                _expand_take_to_cells(
-                    x,
-                    idx,
-                    take_rank1_native,
-                    native_cell_weights,
-                    data_positions=data_positions,
-                    cell_keys=obs_keys[idx],
-                )
-                if cap_high_u_to_remaining:
-                    rank1_lost = row_before - np.asarray(x[idx].sum(axis=1)).ravel()
-                    u_remaining = np.clip(d_idx - rank1_lost, 0.0, None) * float(
-                        high_u_remaining_multiplier
+                if is_u.any():
+                    take_u = np.where(is_u, y_cl, 0.0)
+                    if cap_high_u_to_remaining:
+                        u_cap = np.clip(d_idx, 0.0, None) * float(high_u_remaining_multiplier)
+                        take_u = _cap_take_to_remaining(take_u, u_cap)
+                    else:
+                        u_cap = d_idx
+                    _expand_take_to_cells(
+                        x,
+                        idx,
+                        take_u,
+                        u_cap,
+                        data_positions=data_positions,
+                        cell_keys=obs_keys[idx],
                     )
-                    take_u = _cap_take_to_remaining(take_u, u_remaining)
-                else:
-                    u_remaining = d_idx
-                _expand_take_to_cells(
+                u_lost = row_before - np.asarray(x[idx].sum(axis=1)).ravel()
+                rem_d = np.clip(d_idx - u_lost, 0.0, None)
+                eff_protect = float(native_protection) * protect_scale
+                _expected_share_nonu_subtract(
                     x,
                     idx,
-                    take_u,
-                    u_remaining,
+                    d_idx,
+                    rem_d,
+                    n_idx,
+                    chi,
+                    is_u,
                     data_positions=data_positions,
                     cell_keys=obs_keys[idx],
+                    protect_strength=eff_protect,
+                    rank1_budget=rank1_budget if fits_empty else None,
                 )
                 group_key = json.dumps(
                     [None if s is None else str(s), str(t)],

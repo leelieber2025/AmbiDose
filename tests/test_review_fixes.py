@@ -585,17 +585,19 @@ def test_level_risk_guardrail_clamps_when_fixed_and_mixture_contradict(monkeypat
     assert sum(1 for r in level_off.values() if r["level_risk"]) == n_types
     assert s_off["median_rho"] > 0.30
     assert s_off["verdict"] == "FAIL"
-    # With guardrail: monotonically capped at default 1.5x cross-type reading (~0.14 vs ~0.37),
+    # With guardrail: monotonically capped at LEVEL_RISK_CAP_DEFAULT (1.1x) cross-type reading,
     # zero float-boundary level_risk leakage, cells labeled level_capped (not ok), verdict is WARN.
+    from ambidose._level import LEVEL_RISK_CAP_DEFAULT
+
     guardrail = ad_on.uns["ambidose"]["dose"]["level_risk_guardrail"]
     assert guardrail["enabled"] is True
-    assert guardrail["cap_multiplier"] == 1.5
+    assert guardrail["cap_multiplier"] == LEVEL_RISK_CAP_DEFAULT
     assert guardrail["n_clamped_groups"] == n_types
     assert s_on["n_trust_level_risk"] == 0
     assert s_on["n_trust_level_capped"] > 0
     assert s_on["n_trust_ok"] == 0
     assert s_on["median_rho"] < s_off["median_rho"] * 0.5
-    assert abs(s_on["median_rho"] - 1.5 * true_rho) < 0.05
+    assert abs(s_on["median_rho"] - LEVEL_RISK_CAP_DEFAULT * true_rho) < 0.05
     assert s_on["verdict"] == "WARN"
     assert any("level_risk guardrail" in r for r in s_on.get("verdict_reasons", []))
 
@@ -730,7 +732,7 @@ def test_adt_before_gex_remaps_native_indices_and_summarize_excludes_adt():
         s_mixed["total_removed_fraction"], s_pure["total_removed_fraction"], atol=1e-6
     )
     # Check version and full params recorded in uns
-    assert mixed.uns["ambidose"]["version"] == amdose.__version__ == "0.6.3"
+    assert mixed.uns["ambidose"]["version"] == amdose.__version__ == "0.6.4"
     params = mixed.uns["ambidose"]["params"]
     assert params["gex_only"] is True
     assert params["clamp_level_risk"] is True

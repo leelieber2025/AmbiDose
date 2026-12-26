@@ -36,12 +36,13 @@ from ._shared import (
 )
 
 LEVEL_TOP_GENES = 4000
-LEVEL_MARKER_GENES = 100
+LEVEL_MARKER_GENES = 60
+LEVEL_MARKER_MIN_GAP = 10.0
 LEVEL_MIN_MARKER_COUNT = 100.0
 LEVEL_MIN_TYPE_CELLS = 60
 LEVEL_MIN_REFERENCES = 4
 LEVEL_RISK_RATIO = 2.0
-LEVEL_RISK_CAP_DEFAULT = 1.5
+LEVEL_RISK_CAP_DEFAULT = 1.1
 
 
 def _weighted_median(values: np.ndarray, weights: np.ndarray) -> float:
@@ -84,21 +85,35 @@ def _type_readings(x, n, chi, in_sample, types):
     if pos.size == 0:
         return stats, out
     top = pos[np.argsort(-chi[pos])[:LEVEL_TOP_GENES]]
+    names = list(stats)
+    profs = np.vstack([stats[u]["mean"] / max(float(stats[u]["mean"].sum()), 1e-12) for u in names])
     markers: dict[object, np.ndarray] = {}
-    for u, d in stats.items():
-        profile = d["mean"] / max(float(d["mean"].sum()), 1e-12)
+    for i, u in enumerate(names):
+        d = stats[u]
+        profile = profs[i]
+        other_max = np.max(np.delete(profs, i, axis=0), axis=0)
+        gap_top = np.divide(profile[top], np.maximum(other_max[top], 1e-12))
         enrichment = profile[top] / np.maximum(chi[top], 1e-12)
         counted = d["mean"][top] * d["n_cells"] >= LEVEL_MIN_MARKER_COUNT
-        pick = top[counted][np.argsort(-enrichment[counted])[:LEVEL_MARKER_GENES]]
+        pick = np.array([], dtype=np.int64)
+        for min_gap in (LEVEL_MARKER_MIN_GAP, 5.0, 3.0):
+            elig = counted & (gap_top >= min_gap) & (enrichment > 1.0)
+            if int(elig.sum()) >= 15:
+                cand = top[elig]
+                cand_enrich = enrichment[elig]
+                pick = cand[np.argsort(-cand_enrich)[:LEVEL_MARKER_GENES]]
+                break
+        if pick.size < 15:
+            pick = top[counted][np.argsort(-enrichment[counted])[:LEVEL_MARKER_GENES]]
         markers[u] = pick
     for t, d in stats.items():
         readings = []
         for u, genes in markers.items():
-            if u == t or genes.size < 20:
+            if u == t or genes.size < 10:
                 continue
             expected = d["n_bar"] * chi[genes]
             keep = expected > 0
-            if keep.sum() < 20:
+            if keep.sum() < 10:
                 continue
             readings.append(
                 _weighted_median(
@@ -158,7 +173,7 @@ def cross_type_level_check(
         stats, readings_by_type = _type_readings(x, n, chi, in_sample, types)
         for t, (readings, d) in readings_by_type.items():
             idx = d["idx"]
-            reading = float(min(readings))
+            reading = float(np.quantile(readings, 0.25))
             level = float(dose[idx].sum() / max(float(n[idx].sum()), 1e-12))
             at_risk = bool(reading > 0 and level > ratio * reading * (1.0 + 1e-9))
             if at_risk:

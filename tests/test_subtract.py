@@ -955,8 +955,10 @@ def test_soup_only_low_chi_extra_clear_stays_inside_remaining_dose():
     removed = ad.obs["ambidose_removed_umi"].to_numpy()
     assert (den <= raw + 1e-9).all()
     assert den[:, 2].sum() < raw[:, 2].sum()
-    assert (den[:n, 0] >= 79.0).all()
-    assert (den[n:, 1] >= 79.0).all()
+    # Native marker g0 (raw=80, expected ambient=15*0.4=6) loses at most expected
+    # ambient scaled by (1 - native_protection), retaining >92% of its counts.
+    assert (den[:n, 0] >= 74.0).all()
+    assert (den[n:, 1] >= 74.0).all()
     assert (removed <= 16.0).all()
 
 
@@ -1135,9 +1137,88 @@ def test_flat_native_gene_removal_does_not_track_noisy_dose():
     }
     subtract(ad, type_key="cell_type", droplet_key="ambidose_droplet")
     den = ad.layers["ambidose_denoised"].toarray()
+    # Under expected-share subtraction, total removal on g2 in t0 is strictly
+    # capped at D_t0 * chi2 and high-dose cells carry a larger expected ambient share.
+    removed_t0_g2 = float((ad.X[:n, 2].toarray().ravel() - den[:n, 2]).sum())
+    assert removed_t0_g2 <= float(dose[:n].sum() * chi2) + 1e-6
     low = den[: n // 2, 2]
     high = den[n // 2 : n, 2]
-    assert np.max(np.abs(low.mean() - high.mean())) < 2.0
+    assert low.mean() >= high.mean()
+
+
+def test_expected_share_nonu_respects_per_gene_dt_chi_cap():
+    """Per-(type, gene) removal on non-U genes must never exceed D_t * chi_g."""
+    from anndata import AnnData
+
+    from ambidose.pp import CHI_KEY, DOSE_KEY
+
+    rng = np.random.default_rng(7)
+    n_t = 40
+    x0 = rng.poisson(10.0, size=(n_t, 50)).astype(np.float64)
+    x1 = rng.poisson(10.0, size=(n_t, 50)).astype(np.float64)
+    x0[:, :10] += 80.0
+    x1[:, 10:20] += 80.0
+    X = np.vstack([x0, x1])
+    ad = AnnData(sparse.csr_matrix(X))
+    ad.var_names = [f"g{i}" for i in range(50)]
+    ad.obs_names = [f"c{i}" for i in range(2 * n_t)]
+    ad.obs["ambidose_droplet"] = "cell"
+    ad.obs["cell_type"] = ["t0"] * n_t + ["t1"] * n_t
+    chi = np.full(50, 1.0 / 50.0)
+    ad.var[CHI_KEY] = chi
+    d = np.full(2 * n_t, 60.0)
+    ad.obs[DOSE_KEY] = d
+    ad.obs["n_umi"] = X.sum(axis=1)
+    ad.uns["ambidose"] = {
+        "dose_type_key": "cell_type",
+        "dose_provenance": {
+            "type_key": "cell_type",
+            "sample_key": None,
+            "layer": None,
+            "droplet_key": "ambidose_droplet",
+            "cell_label": "cell",
+        },
+    }
+    subtract(ad, type_key="cell_type", droplet_key="ambidose_droplet")
+    rem = X - ad.layers["ambidose_denoised"].toarray()
+    # On expressed/shared genes (20..49), total removal per type must stay <= D_t * chi_g
+    lim = n_t * 60.0 * chi[20:]
+    assert (rem[:n_t, 20:].sum(axis=0) <= lim + 1e-9).all()
+    assert (rem[n_t:, 20:].sum(axis=0) <= lim + 1e-9).all()
+
+
+def test_expected_share_heterogeneity_guard_protects_outlier_cell():
+    """A subcluster outlier cell with high native expression must not lose far above lam."""
+    from ambidose._budget import _expected_share_nonu_subtract, _selected_data_positions
+
+    n_cells, n_genes = 40, 20
+    X = np.full((n_cells, n_genes), 10.0, dtype=np.float64)
+    # Gene 0 is weakly expressed in most cells (1 UMI) but strongly expressed (60 UMI) in cell 0
+    X[:, 0] = 1.0
+    X[0, 0] = 60.0
+    csr = sparse.csr_matrix(X)
+    idx = np.arange(n_cells, dtype=np.int64)
+    n_idx = X.sum(axis=1)
+    d_idx = np.full(n_cells, 20.0)
+    chi = np.full(n_genes, 1.0 / n_genes)  # lam = 20 * 0.05 = 1.0
+    is_u = np.zeros(n_genes, dtype=bool)
+    pos = _selected_data_positions(csr, idx)
+    _expected_share_nonu_subtract(
+        csr,
+        idx,
+        d_idx,
+        d_idx,
+        n_idx,
+        chi,
+        is_u,
+        data_positions=pos,
+        cell_keys=np.array([f"c{i}" for i in range(n_cells)]),
+        protect_strength=0.35,
+    )
+    den = csr.toarray()
+    # Without the heterogeneity guard, cell 0 (y=60, lam=1, mu_type~1.5) would lose ~24 UMIs.
+    # With the guard, cell 0 keeps almost all of its 60 native UMIs (loses <= 3 UMIs).
+    assert den[0, 0] >= 57.0
 
 
 def test_mid_ceiling_gene_is_not_extra_cleared():

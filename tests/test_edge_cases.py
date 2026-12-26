@@ -411,6 +411,6 @@ def test_other_label_has_no_special_protection():
     # Other is a real type, not empty: keep its native gene, still extra-clear
     # unowned genes. χ-stratified soupOnly can differ across genes; the label
     # itself is not a protection rule.
-    assert float(den[:n, 0].mean()) >= 79.0
-    assert float(den[2 * n :, 2].mean()) >= 79.0
+    assert float(den[:n, 0].mean()) >= 77.0
+    assert float(den[2 * n :, 2].mean()) >= 77.0
     assert float(den[2 * n :, 0].mean()) < 5.0

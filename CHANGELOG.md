@@ -4,6 +4,14 @@ All notable changes to this project are documented in this file.
 
 ## [Unreleased]
 
+## [0.6.4] - 2026-12-25
+
+### Changed
+
+- Replaced non-U rank-1 leftover budget migration with U-first conservative expected-share subtraction (`_expected_share_nonu_subtract`): unexpressed unowned genes (`is_u`, including strongly other-type-owned exclusive markers) are extra-cleared first within per-cell dose, and non-U genes are subtracted by expected ambient share with an unbiased within-type heterogeneity guard, conservative native protection (`native_protection=0.35` by default), and a strict per-(type, gene) $D_t \chi_g$ cap allocated deterministically in integer UMIs.
+- Improved `cross_type_level_check` (`_level.py`) to select exclusive reference markers by cross-type expression gap and aggregate reference readings with the robust 25th percentile (`q25`) rather than the minimum, preventing single noisy clusters from collapsing readings while remaining resilient to closely related subtypes; tightened the default one-sided `level_risk_cap` from `1.5` to `1.1`.
+- Added an independent QC check (`ubiquitous_over_removal`) in `uns['ambidose']['trust']` that compares removal on ubiquitous/shared genes against the independent cross-type ambient expectation rather than the model's own dose, and refined `WARN` thresholds so routine minor guardrail calibration (`<=1.5x`), small unverified clusters (`<=5%` of cells), and conservative native-protection execution ratios no longer cause false-alarm `WARN` verdicts.
+
 ## [0.6.3] - 2026-12-25
 
 ### Changed

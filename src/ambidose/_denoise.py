@@ -12,8 +12,9 @@ import pandas as pd
 from anndata import AnnData
 from scipy import sparse
 
+from ._budget import NATIVE_PROTECTION_DEFAULT
 from ._chi import estimate_chi
-from ._dose import estimate_dose_adaptive
+from ._dose import _native_everywhere_mask, estimate_dose_adaptive
 from ._droplets import (
     _normalized_barcode_map,
     call_cells,
@@ -279,6 +280,7 @@ def _write_rho_trust(
     pred_total = 0.0
     removed_total = 0.0
     sample_unspent = False
+    ubiquitous_over_removal_groups: list[dict] = []
     if layer_out in adata.layers and DOSE_KEY in adata.obs:
         raw = raw_count_matrix(adata)
         den = _as_csr(adata.layers[layer_out])
@@ -290,14 +292,76 @@ def _write_rho_trust(
         execution_ratio[positive_dose] = removed[positive_dose] / pred[positive_dose]
         positive_raw = n_raw > 0
         removed_fraction[positive_raw] = removed[positive_raw] / n_raw[positive_raw]
-        under_execution = is_cell & positive_dose & (execution_ratio < UNDER_EXECUTION_RATIO)
+        params_meta = stored_amb0.get("params", {}) if isinstance(stored_amb0, dict) else {}
+        nat_prot = float(params_meta.get("native_protection", 0.0) or 0.0)
+        eff_under_ratio = UNDER_EXECUTION_RATIO * max(1.0 - float(np.clip(nat_prot, 0.0, 0.9)), 0.1)
+        under_execution = is_cell & positive_dose & (execution_ratio < eff_under_ratio)
         over_removal = is_cell & (
             (positive_dose & (execution_ratio > OVER_EXECUTION_RATIO))
             | (removed_fraction > OVER_REMOVAL_FRACTION)
         )
         pred_total = float(pred[is_cell].sum())
         removed_total = float(removed[is_cell].sum())
-        sample_unspent = pred_total > 0 and removed_total < UNDER_EXECUTION_RATIO * pred_total
+        sample_unspent = pred_total > 0 and removed_total < eff_under_ratio * pred_total
+        # Independent QC (does not rely on pred_dose): check whether ubiquitous/shared
+        # genes expressed across all types were removed beyond the independent
+        # cross-type ambient expectation D_t_xtype * chi_g.
+        if level_table and type_key is not None and type_key in adata.obs.columns:
+            from ._shared import _chi_for_obs, _sample_names
+
+            types_qc = _validated_type_values(adata, type_key).astype(str).to_numpy()
+            samples_qc = _sample_names(adata, sample_key)
+            sample_of_qc = np.array([None] * n, dtype=object) if samples_qc is None else samples_qc
+            groups_qc = [None] if samples_qc is None else list(pd.unique(samples_qc))
+            level_lookup = {
+                (str(r.get("sample", "")), str(r.get("type", ""))): float(
+                    r.get("cross_type_reading", float("nan"))
+                )
+                for r in level_table
+            }
+            for s_qc in groups_qc:
+                s_str = "" if s_qc is None else str(s_qc)
+                try:
+                    chi_qc = np.asarray(
+                        _chi_for_obs(
+                            adata,
+                            sample_key=sample_key if s_qc is not None else None,
+                            sample_name=s_qc,
+                        ),
+                        dtype=np.float64,
+                    )
+                except (KeyError, ValueError):
+                    continue
+                in_s_qc = is_cell & (sample_of_qc == s_qc)
+                if not in_s_qc.any():
+                    continue
+                ubiq = _native_everywhere_mask(
+                    raw, n_raw, chi_qc, types_qc, in_s_qc, max_type_mean=None
+                )
+                if not ubiq.any():
+                    continue
+                chi_ubiq = float(chi_qc[ubiq].sum())
+                if chi_ubiq <= 0.0:
+                    continue
+                for t_qc in pd.unique(types_qc[in_s_qc]):
+                    r_xt = level_lookup.get((s_str, str(t_qc)), float("nan"))
+                    if not (np.isfinite(r_xt) and r_xt > 0.0):
+                        continue
+                    idx_t = np.flatnonzero(in_s_qc & (types_qc == t_qc))
+                    if idx_t.size == 0:
+                        continue
+                    rem_ubiq = float(raw[idx_t][:, ubiq].sum() - den[idx_t][:, ubiq].sum())
+                    exp_ubiq = r_xt * float(n_raw[idx_t].sum()) * chi_ubiq
+                    if exp_ubiq > 0.0 and rem_ubiq > max(1.5 * exp_ubiq, exp_ubiq + 50.0):
+                        ubiquitous_over_removal_groups.append(
+                            {
+                                "sample": s_str,
+                                "type": str(t_qc),
+                                "removed_umi": rem_ubiq,
+                                "expected_ambient_umi": exp_ubiq,
+                                "ratio": rem_ubiq / exp_ubiq,
+                            }
+                        )
     adata.obs["ambidose_dose_execution_ratio"] = execution_ratio
     adata.obs["ambidose_removed_fraction"] = removed_fraction
     adata.obs["ambidose_trust_under_execution"] = under_execution
@@ -358,6 +422,7 @@ def _write_rho_trust(
         sample_unspent=sample_unspent,
         input_warnings=input_warnings,
         guardrail_meta=guardrail_meta,
+        ubiquitous_over_removal_groups=ubiquitous_over_removal_groups,
     )
     uns = dict(adata.uns.get("ambidose", {}))
     uns["droplet_key"] = droplet_key
@@ -368,6 +433,9 @@ def _write_rho_trust(
         "predicted_removed_umi": pred_total,
         "actual_removed_umi": removed_total,
         "sample_dose_unspent": sample_unspent,
+        "ubiquitous_over_removal": {
+            f"ubiq_{i:06d}": row for i, row in enumerate(ubiquitous_over_removal_groups)
+        },
         "verdict": verdict,
         "verdict_reasons": verdict_reasons,
         "verdict_next_steps": verdict_next_steps,
@@ -391,6 +459,7 @@ def _compute_verdict(
     sample_unspent: bool,
     input_warnings: list[str],
     guardrail_meta: dict | None = None,
+    ubiquitous_over_removal_groups: list[dict] | None = None,
 ) -> tuple[str, list[str], list[str]]:
     """Return ``(verdict, reasons, next_steps)`` where verdict is PASS, WARN, or FAIL."""
     reasons: list[str] = []
@@ -423,16 +492,33 @@ def _compute_verdict(
         )
     n_clamped = int(guardrail_meta.get("n_clamped_groups", 0))
     if n_clamped > 0:
+        from ._level import LEVEL_RISK_RATIO
+
         clamped_dict = guardrail_meta.get("clamped_groups", {})
         clamped_cells = sum(int(r.get("n_cells", 0)) for r in clamped_dict.values())
-        cap_mult = guardrail_meta.get("cap_multiplier", 1.5)
-        reasons.append(
-            f"level_risk guardrail capped {n_clamped} type(s) ({clamped_cells:,} cells) "
-            f"at {float(cap_mult):.2g}x the cross-type reading"
+        cap_mult = guardrail_meta.get("cap_multiplier", 1.1)
+        # Distinguish routine minor calibration (e.g. 1.2-1.4x -> 1.1x) from
+        # material pre-cap overestimation (>2x cross-type reading, or >1.5x on
+        # >20% of cells). Routine clamping is recorded in uns/obs without WARN.
+        severe_clamped = any(
+            float(r.get("original_rho", 0.0))
+            > LEVEL_RISK_RATIO * max(float(r.get("cross_type_reading", 0.0)), 1e-12)
+            for r in clamped_dict.values()
         )
-        next_steps.append(
-            "inspect uns['ambidose']['dose']['level_risk_guardrail'] and compare fixed vs mixture ρ"
+        moderate_clamped_cells = sum(
+            int(r.get("n_cells", 0))
+            for r in clamped_dict.values()
+            if float(r.get("original_rho", 0.0))
+            > 1.5 * max(float(r.get("cross_type_reading", 0.0)), 1e-12)
         )
+        if severe_clamped or (moderate_clamped_cells / n_cell > 0.20):
+            reasons.append(
+                f"level_risk guardrail capped {n_clamped} type(s) ({clamped_cells:,} cells) "
+                f"at {float(cap_mult):.2g}x the cross-type reading"
+            )
+            next_steps.append(
+                "inspect uns['ambidose']['dose']['level_risk_guardrail'] and compare fixed vs mixture ρ"
+            )
     if guardrail_meta.get("unverified"):
         unv_samples = guardrail_meta.get("unverified_samples", {})
         unv_small = guardrail_meta.get("unverified_small_types", {})
@@ -441,15 +527,28 @@ def _compute_verdict(
                 if rec.get("reason"):
                     reasons.append(str(rec["reason"]))
             if unv_small:
-                n_small = len(unv_small)
-                small_samples = sorted(
-                    {str(rec.get("sample", "")) for rec in unv_small.values() if rec.get("sample")}
-                )
-                sample_note = f" across {len(small_samples)} sample(s)" if small_samples else ""
-                reasons.append(
-                    f"{n_small} small/rare type(s) (<60 cells){sample_note} with elevated ρ "
-                    "could not be verified by cross-type check; see "
-                    "uns['ambidose']['dose']['level_risk_guardrail']['unverified_small_types']"
+                small_cells = sum(int(rec.get("n_cells", 0)) for rec in unv_small.values())
+                if small_cells / n_cell > _VERDICT_WARN_CELL_FRACTION:
+                    n_small = len(unv_small)
+                    small_samples = sorted(
+                        {
+                            str(rec.get("sample", ""))
+                            for rec in unv_small.values()
+                            if rec.get("sample")
+                        }
+                    )
+                    sample_note = f" across {len(small_samples)} sample(s)" if small_samples else ""
+                    reasons.append(
+                        f"{n_small} small/rare type(s) (<60 cells){sample_note} with elevated ρ "
+                        "could not be verified by cross-type check; see "
+                        "uns['ambidose']['dose']['level_risk_guardrail']['unverified_small_types']"
+                    )
+                    next_steps.append(
+                        "inspect fixed vs mixture ρ in uns['ambidose']['dose']['selection'] and check marker retention"
+                    )
+            if unv_samples:
+                next_steps.append(
+                    "inspect fixed vs mixture ρ in uns['ambidose']['dose']['selection'] and check marker retention"
                 )
         else:
             unv_reason = str(
@@ -457,15 +556,24 @@ def _compute_verdict(
                 or "unable to verify ρ via cross-type check while fixed and mixture estimates disagree"
             )
             reasons.append(unv_reason)
-        next_steps.append(
-            "inspect fixed vs mixture ρ in uns['ambidose']['dose']['selection'] and check marker retention"
-        )
+            next_steps.append(
+                "inspect fixed vs mixture ρ in uns['ambidose']['dose']['selection'] and check marker retention"
+            )
     if sample_unspent:
         reasons.append(
             "sample_dose_unspent: less than half of predicted library-wide ambient UMIs were removed"
         )
         next_steps.append(
             "verify that empty-droplet χ matches the library and that merged GEM libraries pass sample_key"
+        )
+    if ubiquitous_over_removal_groups:
+        max_ratio = max(float(r.get("ratio", 0.0)) for r in ubiquitous_over_removal_groups)
+        reasons.append(
+            f"ubiquitous_over_removal: shared genes exceeded independent cross-type ambient "
+            f"expectation in {len(ubiquitous_over_removal_groups)} type(s) (up to {max_ratio:.2f}x)"
+        )
+        next_steps.append(
+            "inspect uns['ambidose']['trust']['ubiquitous_over_removal'] and consider lowering level_risk_cap"
         )
     for w in input_warnings:
         reasons.append(w)
@@ -1076,6 +1184,7 @@ def denoise(
     relax_hk_when_soup_like: bool = False,
     cap_high_u_to_remaining: bool = True,
     high_u_remaining_multiplier: float = 1.0,
+    native_protection: float = NATIVE_PROTECTION_DEFAULT,
     typing_fast: bool = True,
     n_jobs: int | None = None,
     report: bool | str | Path = False,
@@ -1466,6 +1575,7 @@ def denoise(
         "relax_hk_when_soup_like": bool(relax_hk_when_soup_like),
         "cap_high_u_to_remaining": bool(cap_high_u_to_remaining),
         "high_u_remaining_multiplier": float(high_u_remaining_multiplier),
+        "native_protection": float(native_protection),
         "typing_fast": bool(typing_fast),
         "n_jobs": resolved_n_jobs,
         "doublet_exclude_q": doublet_exclude_q,
@@ -1539,6 +1649,7 @@ def denoise(
             relax_hk_when_soup_like=relax_hk_when_soup_like,
             cap_high_u_to_remaining=cap_high_u_to_remaining,
             high_u_remaining_multiplier=high_u_remaining_multiplier,
+            native_protection=native_protection,
             n_jobs=resolved_n_jobs,
             doublet_exclude_q=doublet_exclude_q,
         )

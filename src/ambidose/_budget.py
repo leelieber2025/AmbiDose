@@ -18,6 +18,8 @@ REALLOC_RT_MAX = 1.0
 SOUP_ONLY_CHI_MASS = 1.0
 # Gate ceiling/collision protection on a cross-type r_t comparison.
 CEILING_CROSS_TYPE_GATE = True
+# Default conservative native-gene protection strength on non-U expected-share subtraction.
+NATIVE_PROTECTION_DEFAULT = 0.35
 
 
 def _high_chi_u_mask(
@@ -646,3 +648,138 @@ def _expand_take_to_cells(
                 keys[local_rows],
             )
             x.data[data_idx[has_room]] = room_i - take
+
+
+def _expected_share_nonu_subtract(
+    x,
+    idx: np.ndarray,
+    d_idx: np.ndarray,
+    rem_d: np.ndarray,
+    n_idx: np.ndarray,
+    chi: np.ndarray,
+    is_u: np.ndarray,
+    *,
+    data_positions,
+    cell_keys,
+    protect_strength: float = NATIVE_PROTECTION_DEFAULT,
+    rank1_budget: float | None = None,
+) -> None:
+    """Subtract ambient from non-U genes by expected share with strict D_t*chi_g cap.
+
+    For each cell c in type t and non-U gene g:
+      - lam = d_eff_c * chi_g
+      - mu_type = max(n_c - d_c, 0) * p_nat_g, where p_nat_g ~ max(Y_tg - D_t*chi_g, 0)
+      - Unbiased within-type heterogeneity guard: if y_cg significantly exceeds
+        mu_type + lam (subpopulation or continuous-program outlier), shift mu_eff
+        upward to max(mu_type, y_cg - lam) so removal stays near ~lam.
+      - Expected share: share = lam / (lam + mu_eff), scaled by
+        (1 - protect_strength * mu_type / (lam + mu_type)).
+      - Hard per-(type, gene) cap: integer total removal <= D_eff * chi_g,
+        allocated deterministically across cells by cell_keys.
+    """
+    idx = np.asarray(idx, dtype=np.int64)
+    if idx.size == 0:
+        return
+    dk = np.clip(np.asarray(d_idx, dtype=np.float64), 0.0, None)
+    rem = np.clip(np.asarray(rem_d, dtype=np.float64), 0.0, None)
+    nk = np.clip(np.asarray(n_idx, dtype=np.float64), 0.0, None)
+    chi = np.asarray(chi, dtype=np.float64)
+    is_u = np.asarray(is_u, dtype=bool)
+    D_t = float(dk.sum())
+    if D_t <= 0.0 or float(rem.sum()) <= 0.0:
+        return
+
+    keys = (
+        np.arange(idx.size).astype(str) if cell_keys is None else np.asarray(cell_keys).astype(str)
+    )
+    if keys.shape != (idx.size,):
+        raise ValueError("cell_keys must match idx")
+    if not pd.Index(keys).is_unique:
+        raise ValueError("cell_keys must be unique after string conversion")
+
+    sub_csr = x[idx]
+    obs_t = np.asarray(sub_csr.sum(axis=0)).ravel().astype(np.float64)
+    non_u_g = np.flatnonzero((~is_u) & (obs_t > 0.0) & (chi > 0.0))
+    if non_u_g.size == 0:
+        return
+
+    # Effective per-cell non-U dose: bounded by remaining per-cell budget and rank1_budget.
+    chi_nonu = float(chi[~is_u].sum())
+    if chi_nonu <= 0.0:
+        return
+    cell_scale = np.minimum(1.0, np.divide(rem, np.maximum(dk * chi_nonu, 1e-12)))
+    dk_eff = dk * cell_scale
+    if rank1_budget is not None and np.isfinite(rank1_budget):
+        d_eff_sum = float(dk_eff.sum())
+        if d_eff_sum > float(rank1_budget) and d_eff_sum > 0.0:
+            dk_eff = dk_eff * (max(float(rank1_budget), 0.0) / d_eff_sum)
+    D_eff = float(dk_eff.sum())
+    if D_eff <= 0.0:
+        return
+
+    exp_t = D_t * chi
+    nat_tot = np.maximum(obs_t - exp_t, 0.0)
+    nat_tot[is_u] = 0.0
+    nat_sum = float(nat_tot.sum())
+    p_nat = nat_tot / nat_sum if nat_sum > 0.0 else np.zeros_like(chi)
+    n_nat = np.maximum(nk - dk, 0.0)
+    p_str = float(np.clip(protect_strength, 0.0, 1.0))
+
+    if data_positions is None:
+        x.sort_indices()
+        data_positions = sparse.csr_matrix(
+            (np.arange(1, x.nnz + 1, dtype=np.int64), x.indices, x.indptr),
+            shape=x.shape,
+            copy=False,
+        )
+
+    chunk_size = 3000
+    for start in range(0, non_u_g.size, chunk_size):
+        chunk = non_u_g[start : start + chunk_size]
+        pos_csc = data_positions[idx][:, chunk].tocsc()
+        for j, g in enumerate(chunk):
+            a, b = int(pos_csc.indptr[j]), int(pos_csc.indptr[j + 1])
+            if a == b:
+                continue
+            d_idx_col = pos_csc.data[a:b] - 1
+            values = x.data[d_idx_col]
+            has_room = values > 0.0
+            if not has_room.any():
+                continue
+            d_idx_col = d_idx_col[has_room]
+            loc_rows = pos_csc.indices[a:b][has_room]
+            y_val = values[has_room]
+            room_i = np.rint(y_val).astype(np.int64)
+
+            lam_g = dk_eff[loc_rows] * chi[g]
+            mu_type_g = n_nat[loc_rows] * p_nat[g]
+            exp_tot_g = mu_type_g + lam_g
+            outlier = y_val > (exp_tot_g + 3.0 * np.sqrt(np.maximum(exp_tot_g, 0.25)) + 2.0)
+            mu_eff_g = np.where(outlier, np.maximum(mu_type_g, y_val - lam_g), mu_type_g)
+
+            denom = lam_g + mu_eff_g
+            share = np.divide(lam_g, denom, out=np.zeros_like(lam_g), where=denom > 0.0)
+            take = y_val * share
+            if p_str > 0.0:
+                denom_t = lam_g + mu_type_g
+                nat_frac = np.divide(
+                    mu_type_g, denom_t, out=np.zeros_like(lam_g), where=denom_t > 0.0
+                )
+                take = take * (1.0 - p_str * nat_frac)
+
+            tot_take = float(take.sum())
+            if tot_take <= 1e-12:
+                continue
+            lim_g = D_eff * chi[g]
+            tgt = min(tot_take, float(lim_g))
+            if tgt >= lim_g - 1e-12:
+                tgt = float(np.floor(lim_g + 1e-9))
+            if tgt < 0.5:
+                continue
+            col_take = _alloc_integer_budget_validated(
+                tgt,
+                room_i,
+                take,
+                keys[loc_rows],
+            )
+            x.data[d_idx_col] = room_i - col_take
