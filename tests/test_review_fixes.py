@@ -745,7 +745,7 @@ def test_adt_before_gex_remaps_native_indices_and_summarize_excludes_adt():
         s_mixed["total_removed_fraction"], s_pure["total_removed_fraction"], atol=1e-6
     )
     # Check version and full params recorded in uns
-    assert mixed.uns["ambidose"]["version"] == amdose.__version__ == "0.6.5"
+    assert mixed.uns["ambidose"]["version"] == amdose.__version__ == "0.6.6"
     params = mixed.uns["ambidose"]["params"]
     assert params["gex_only"] is True
     assert params["clamp_level_risk"] is True

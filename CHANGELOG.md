@@ -4,6 +4,15 @@ All notable changes to this project are documented in this file.
 
 ## [Unreleased]
 
+## [0.6.6] - 2026-12-26
+
+### Changed
+
+- Added **lineage-owned marker protection** (`OWNED_PROTECTION_STRENGTH = 0.85`) in `_expected_share_nonu_subtract` for dominant-owner and multi-subtype co-owner genes (`prof >= 0.35 * max_p` and `prof >= 2.5 * median_other_p`, excluding ubiquitous genes), while keeping shared/ubiquitous genes at `native_protection = 0.05`. This prevents over-subtraction of endogenous lineage markers in dominant-lineage tissues (e.g. `GSE218853` `nuc2` PT loss `37.8% -> 6.8%`, `ERS 0.818 -> 0.931`) and multi-subcluster lineages (e.g. DRG neuron subtypes `Tubb3` retention `94.4% -> 98.8%`).
+- Upgraded `_cap_take_to_remaining()` to allocate per-cell U-gene budget greedily in descending $\chi_g$ order when total U-gene take exceeds the remaining dose budget, ensuring top ambient markers are cleared completely rather than proportionally diluted.
+- Added a **cell-size asymmetry rescue branch** to `strong_other` in `subtract()`: alongside the `12x` normalized-profile exclusive marker rule (`rt_ceil <= 0.85`), genes that are `>=4x` higher in normalized profile AND `>=20x` higher in raw mean UMI/cell in another type (with `rt_ceil <= 0.50`) are rescued into `is_u` so additive ambient UMI from large cells (e.g. 60k–90k UMI neurons) into small cells (e.g. 2k UMI glia) is cleared cleanly (DRG `Tubb3` off-target detection `33.4% -> 11.5%`, off-target UMI removal `86.9%`).
+- Raised the expressing-subset U-revocation minimum fraction in `_revoke_u_with_expressing_subset()` from `max(20, 1%)` to `max(20, 3%)` so 1–2% heterotypic doublets do not revoke true foreign markers for an entire cluster.
+
 ## [0.6.5] - 2026-12-25
 
 ### Changed

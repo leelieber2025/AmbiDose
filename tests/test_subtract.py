@@ -1994,3 +1994,63 @@ def test_analytic_anchor_weights_fall_back_to_dose_rank_without_signal():
     assert meta["reliability"] == pytest.approx(0.0)
     assert meta["anchor_weight"] == pytest.approx(0.0)
     assert np.allclose(weights, [1.0, 0.5])
+
+
+def test_cap_take_to_remaining_chi_priority():
+    from ambidose._budget import _cap_take_to_remaining
+
+    take = np.array([10.0, 10.0, 10.0])
+    remaining = np.array([15.0])
+    chi = np.array([0.05, 0.50, 0.20])
+    capped = _cap_take_to_remaining(take, remaining, chi=chi)
+    # Highest-chi gene (idx 1) gets full 10.0, second-highest (idx 2) gets remaining 5.0,
+    # lowest-chi gene (idx 0) gets 0.0.
+    assert capped[1] == pytest.approx(10.0)
+    assert capped[2] == pytest.approx(5.0)
+    assert capped[0] == pytest.approx(0.0)
+    assert capped.sum() == pytest.approx(15.0)
+
+
+def test_expected_share_owned_protection_exceeds_shared():
+    from ambidose._budget import _expected_share_nonu_subtract
+
+    x_owned = sparse.csr_matrix(np.full((40, 2), 100, dtype=np.int64))
+    x_shared = x_owned.copy()
+    idx = np.arange(40)
+    d_idx = np.full(40, 50.0)
+    n_idx = np.full(40, 200.0)
+    chi = np.array([0.5, 0.5])
+    is_u = np.zeros(2, dtype=bool)
+    cell_keys = np.array([f"c{i}" for i in range(40)])
+    _expected_share_nonu_subtract(
+        x_owned,
+        idx,
+        d_idx,
+        d_idx,
+        n_idx,
+        chi,
+        is_u,
+        data_positions=None,
+        cell_keys=cell_keys,
+        protect_strength=0.05,
+        native_confidence=np.array([1.0, 0.0]),
+        owned_protect_scale=1.0,
+    )
+    _expected_share_nonu_subtract(
+        x_shared,
+        idx,
+        d_idx,
+        d_idx,
+        n_idx,
+        chi,
+        is_u,
+        data_positions=None,
+        cell_keys=cell_keys,
+        protect_strength=0.05,
+        native_confidence=np.zeros(2),
+        owned_protect_scale=1.0,
+    )
+    # Gene 0 with owned protection (0.85) retains far more than shared (0.05).
+    assert float(x_owned[:, 0].sum()) > float(x_shared[:, 0].sum())
+    # Gene 1 has native_confidence=0 so both paths match.
+    assert float(x_owned[:, 1].sum()) == pytest.approx(float(x_shared[:, 1].sum()))

@@ -20,6 +20,8 @@ SOUP_ONLY_CHI_MASS = 1.0
 CEILING_CROSS_TYPE_GATE = True
 # Default conservative native-gene protection strength on non-U expected-share subtraction.
 NATIVE_PROTECTION_DEFAULT = 0.05
+# Protection strength on lineage-enriched owned markers (dominant or subtype-enriched, non-ubiquitous).
+OWNED_PROTECTION_STRENGTH = 0.85
 
 
 def _high_chi_u_mask(
@@ -76,22 +78,52 @@ def _revoke_u_with_expressing_subset(
     else:
         y = np.asarray(block, dtype=np.float64)
         n_hot = np.count_nonzero(y > thresh[None, :], axis=0)
-    min_hot = max(int(min_cells), int(0.01 * eval_idx.size))
+    min_hot = max(int(min_cells), int(0.03 * eval_idx.size))
     is_u[genes[n_hot >= min_hot]] = False
     return is_u
 
 
-def _cap_take_to_remaining(take: np.ndarray, remaining: np.ndarray) -> np.ndarray:
-    """Scale a type-pooled take so it cannot exceed remaining per-cell dose."""
+def _cap_take_to_remaining(
+    take: np.ndarray,
+    remaining: np.ndarray,
+    chi: np.ndarray | None = None,
+) -> np.ndarray:
+    """Cap a type-pooled U-gene take to remaining per-cell dose.
+
+    When ``chi`` is provided and ``take.sum() > remaining.sum()``, allocate
+    budget greedily in descending ``chi`` order so dominant foreign ambient
+    markers are cleared completely before marginal low-χ tail genes, rather
+    than proportionally shrinking every foreign marker and leaving residuals.
+    """
     take = np.asarray(take, dtype=np.float64).copy()
     cap = float(np.clip(np.asarray(remaining, dtype=np.float64), 0.0, None).sum())
     tgt = float(take.sum())
     if cap <= 0.0 or tgt <= 0.0:
         take[:] = 0.0
         return take
-    if tgt > cap:
+    if tgt <= cap:
+        return take
+    if chi is None:
         take *= cap / tgt
-    return take
+        return take
+    chi_v = np.asarray(chi, dtype=np.float64)
+    pos = np.flatnonzero(take > 0.0)
+    # Deterministic descending chi order (tie-break by gene index).
+    order = pos[np.lexsort((pos, -chi_v[pos]))]
+    out = np.zeros_like(take)
+    left = cap
+    for g in order:
+        if left <= 0.0:
+            break
+        v = float(take[g])
+        if v <= left:
+            out[g] = v
+            left -= v
+        else:
+            out[g] = left
+            left = 0.0
+            break
+    return out
 
 
 def _dose_enrichment_scales(
@@ -677,6 +709,8 @@ def _expected_share_nonu_subtract(
     data_positions,
     cell_keys,
     protect_strength: float = NATIVE_PROTECTION_DEFAULT,
+    native_confidence: np.ndarray | None = None,
+    owned_protect_scale: float = 1.0,
     rank1_budget: float | None = None,
 ) -> None:
     """Subtract ambient from non-U genes by expected share with strict D_t*chi_g cap.
@@ -739,6 +773,12 @@ def _expected_share_nonu_subtract(
     p_nat = nat_tot / nat_sum if nat_sum > 0.0 else np.zeros_like(chi)
     n_nat = np.maximum(nk - dk, 0.0)
     p_str = float(np.clip(protect_strength, 0.0, 1.0))
+    own_scale = float(np.clip(owned_protect_scale, 0.0, 1.0))
+    conf_v = (
+        np.clip(np.asarray(native_confidence, dtype=np.float64), 0.0, 1.0)
+        if native_confidence is not None
+        else None
+    )
 
     if data_positions is None:
         x.sort_indices()
@@ -775,7 +815,9 @@ def _expected_share_nonu_subtract(
             denom = lam_g + mu_eff_g
             share = np.divide(lam_g, denom, out=np.zeros_like(lam_g), where=denom > 0.0)
             take = y_val * share
-            if p_str > 0.0:
+            if conf_v is not None and own_scale > 0.0 and conf_v[g] > 0.0:
+                take = take * (1.0 - OWNED_PROTECTION_STRENGTH * conf_v[g] * own_scale)
+            elif p_str > 0.0:
                 denom_t = lam_g + mu_type_g
                 nat_frac = np.divide(
                     mu_type_g, denom_t, out=np.zeros_like(lam_g), where=denom_t > 0.0

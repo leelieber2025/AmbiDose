@@ -380,16 +380,18 @@ def subtract(
                 rank1_budget = d_sum
                 fits_empty = False
                 n_bar_t = float(n_idx.mean()) if idx.size else 0.0
+                exclusive_owned_conf = np.zeros(adata.n_vars, dtype=np.float64)
                 if t in EMPTY_TYPES:
                     is_u = np.zeros(adata.n_vars, dtype=bool)
                     is_p = np.zeros(adata.n_vars, dtype=bool)
                     native_confidence = np.zeros(adata.n_vars)
                     r_t = np.ones(adata.n_vars)
                 elif idx.size < MIN_TYPE_CELLS:
-                    # Too few cells: rank-1 only, no extra-clear.
+                    # Too few cells: rank-1 only, no extra-clear; protect conservatively.
                     is_u = np.zeros(adata.n_vars, dtype=bool)
                     is_p = np.ones(adata.n_vars, dtype=bool)
                     native_confidence = np.ones(adata.n_vars)
+                    exclusive_owned_conf = np.ones(adata.n_vars, dtype=np.float64)
                     r_t = np.ones(adata.n_vars)
                     sample_tiny += int(idx.size)
                 else:
@@ -429,29 +431,58 @@ def subtract(
                         apply_rt_and_collision=True,
                         rho_t=rho_t,
                     )
-                    # Strong other-type exclusive marker rescue: if another type
-                    # expresses gene g at >=15x this type's normalized profile
-                    # while this type sits below the rho=1 ambient ceiling
-                    # (r_t <= 0.85), keep it in is_u even when empty-droplet chi
-                    # underestimates in-cell soup or doublets inflate mean_t
-                    # above rho_t*n_bar*chi.
+                    # Strong other-type exclusive marker rescue:
+                    # 1) Normalized profile >=12x higher in another type while
+                    #    this type sits below the rho=1 ambient ceiling
+                    #    (rt_ceil <= 0.85); OR
+                    # 2) Extreme cell-size asymmetry (e.g. 80k-UMI neurons vs
+                    #    2k-UMI glia): additive ambient UMI inflates the small
+                    #    cell's normalized fraction, so rescue when another type
+                    #    is >=4x higher in normalized profile AND >=20x higher
+                    #    in raw mean UMI/cell while rt_ceil <= 0.50.
                     if t in type_profs_s and len(type_profs_s) >= 2 and n_bar_t > 0.0:
-                        other_max_p = np.max(
-                            [type_profs_s[u] for u in type_profs_s if u != t], axis=0
+                        other_profs = [type_profs_s[u] for u in type_profs_s if u != t]
+                        other_max_p = np.max(other_profs, axis=0)
+                        other_med_p = np.median(other_profs, axis=0)
+                        other_max_mean = np.max(
+                            [type_means[u] for u in type_means if u != t], axis=0
                         )
                         exp_ceil = n_bar_t * chi
                         rt_ceil = np.divide(
                             mean_t, exp_ceil, out=np.zeros_like(mean_t), where=exp_ceil > 0.0
                         )
+                        prof_t_safe = np.maximum(type_profs_s[t], 1e-12)
+                        mean_t_safe = np.maximum(mean_t, 1e-12)
                         strong_other = (
                             (~exclude)
                             & (~native_everywhere)
                             & (chi >= min_chi)
-                            & (other_max_p >= 15.0 * np.maximum(type_profs_s[t], 1e-12))
-                            & (rt_ceil <= 0.85)
+                            & (
+                                ((other_max_p >= 12.0 * prof_t_safe) & (rt_ceil <= 0.85))
+                                | (
+                                    (other_max_p >= 4.0 * prof_t_safe)
+                                    & (other_max_mean >= 20.0 * mean_t_safe)
+                                    & (rt_ceil <= 0.50)
+                                )
+                            )
                             & ~((mean_t > 0.005 * n_bar_t) & (rt_ceil > 0.5))
                         )
                         is_u = is_u | strong_other
+                        # Protect lineage-enriched owned markers (dominant owner or
+                        # multi-subtype co-owner within ~3x of max and >=2.5x above
+                        # median other type, non-ubiquitous) at 85% while keeping
+                        # ubiquitous/shared genes on 5% protection.
+                        dom_t = np.asarray(
+                            dominant_masks.get(t, np.zeros(adata.n_vars, dtype=bool)), dtype=bool
+                        )
+                        max_p_all = np.maximum(type_profs_s[t], other_max_p)
+                        co_owner = (
+                            is_p
+                            & (type_profs_s[t] >= 0.35 * max_p_all)
+                            & (type_profs_s[t] >= 2.5 * np.maximum(other_med_p, 1e-12))
+                        )
+                        excl_own = (dom_t | co_owner) & (~native_everywhere)
+                        exclusive_owned_conf = np.where(excl_own, native_confidence, 0.0)
                     is_u = _revoke_u_with_expressing_subset(x, idx, n, chi, is_u, d_idx=d_v[idx])
                     is_u = _revoke_u_if_rt_winner(is_u, t, type_means, n_bar_s, chi)
                     other_u = np.zeros(adata.n_vars, dtype=bool)
@@ -527,7 +558,7 @@ def subtract(
                     take_u = np.where(is_u, y_cl, 0.0)
                     if cap_high_u_to_remaining:
                         u_cap = np.clip(d_idx, 0.0, None) * float(high_u_remaining_multiplier)
-                        take_u = _cap_take_to_remaining(take_u, u_cap)
+                        take_u = _cap_take_to_remaining(take_u, u_cap, chi=chi)
                     else:
                         u_cap = d_idx
                     _expand_take_to_cells(
@@ -552,6 +583,8 @@ def subtract(
                     data_positions=data_positions,
                     cell_keys=obs_keys[idx],
                     protect_strength=eff_protect,
+                    native_confidence=exclusive_owned_conf,
+                    owned_protect_scale=protect_scale,
                     rank1_budget=rank1_budget if fits_empty else None,
                 )
                 group_key = json.dumps(
