@@ -449,7 +449,7 @@ def subtract(
                             )
                         )
                         is_u = is_u | strong_other
-                    is_u = _revoke_u_with_expressing_subset(x, idx, n, chi, is_u)
+                    is_u = _revoke_u_with_expressing_subset(x, idx, n, chi, is_u, rho_t=rho_t)
                     is_u = _revoke_u_if_rt_winner(is_u, t, type_means, n_bar_s, chi)
                     other_u = np.zeros(adata.n_vars, dtype=bool)
                     for t2, mask_t2 in dominant_masks.items():

@@ -302,7 +302,17 @@ def _write_rho_trust(
         )
         pred_total = float(pred[is_cell].sum())
         removed_total = float(removed[is_cell].sum())
-        sample_unspent = pred_total > 0 and removed_total < eff_under_ratio * pred_total
+        # Intentional empty-consistent skipping on clean/zero-ambient libraries
+        # caps removal to empty-droplet background; do not mislabel that as
+        # under_execution / sample_dose_unspent FAIL.
+        n_empty_skip = int(stored_amb0.get("n_empty_consistent_skip_cells", 0) or 0)
+        n_cells_tot = int(is_cell.sum())
+        mostly_empty_skip = n_cells_tot > 0 and (n_empty_skip >= 0.5 * n_cells_tot)
+        if mostly_empty_skip:
+            under_execution[:] = False
+            sample_unspent = False
+        else:
+            sample_unspent = pred_total > 0 and removed_total < eff_under_ratio * pred_total
         # Independent QC (does not rely on pred_dose): check whether ubiquitous/shared
         # genes expressed across all types were removed beyond the independent
         # cross-type ambient expectation D_t_xtype * chi_g.

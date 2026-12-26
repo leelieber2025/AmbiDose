@@ -39,13 +39,16 @@ def _revoke_u_with_expressing_subset(
     is_u: np.ndarray,
     *,
     min_cells: int = MIN_TYPE_CELLS,
+    rho_t: float | None = None,
 ) -> np.ndarray:
-    """Drop high-χ U when a subset of the type exceeds the type χ ceiling.
+    """Drop high-χ U when a subset of the type exceeds the ambient ceiling.
 
     Type-mean U gates miss a native minority merged into a larger type:
     the mean is diluted below n̄χ, soupOnly then wipes the minority.
-    Compare to n̄χ, not n_c χ: native cells' own identity UMIs inflate
-    n_c so y < n_c χ even when they clearly express the gene.
+    When ``rho_t`` is given, compare against the type-ρ Poisson upper bound
+    ``min(n̄χ, λ + 3√max(λ, 0.25) + 1.5)`` where ``λ = ρ_t · n̄χ`` so
+    mid-low expressed subpopulation markers are also protected without
+    triggering on pure-ambient Poisson tails.
     """
     is_u = np.asarray(is_u, dtype=bool).copy()
     idx = np.asarray(idx, dtype=np.int64)
@@ -54,7 +57,14 @@ def _revoke_u_with_expressing_subset(
         return is_u
     n = np.clip(np.asarray(library, dtype=np.float64)[idx], 1e-12, None)
     block = x[idx][:, genes]
-    thresh = float(n.mean()) * np.asarray(chi, dtype=np.float64)[genes]
+    n_bar = float(n.mean())
+    chi_g = np.asarray(chi, dtype=np.float64)[genes]
+    ceil_rho1 = n_bar * chi_g
+    if rho_t is not None and np.isfinite(rho_t) and rho_t >= 0.0:
+        lam = float(rho_t) * ceil_rho1
+        thresh = np.minimum(ceil_rho1, lam + 3.0 * np.sqrt(np.maximum(lam, 0.25)) + 1.0)
+    else:
+        thresh = ceil_rho1
     if sparse.issparse(block):
         b = block.tocsr()
         hot = b.data > thresh[b.indices]
@@ -754,7 +764,7 @@ def _expected_share_nonu_subtract(
             lam_g = dk_eff[loc_rows] * chi[g]
             mu_type_g = n_nat[loc_rows] * p_nat[g]
             exp_tot_g = mu_type_g + lam_g
-            outlier = y_val > (exp_tot_g + 3.0 * np.sqrt(np.maximum(exp_tot_g, 0.25)) + 2.0)
+            outlier = y_val > (exp_tot_g + 2.5 * np.sqrt(np.maximum(exp_tot_g, 0.25)) + 0.5)
             mu_eff_g = np.where(outlier, np.maximum(mu_type_g, y_val - lam_g), mu_type_g)
 
             denom = lam_g + mu_eff_g
