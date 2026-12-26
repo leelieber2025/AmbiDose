@@ -4,6 +4,13 @@ All notable changes to this project are documented in this file.
 
 ## [Unreleased]
 
+## [0.6.5] - 2026-12-25
+
+### Changed
+
+- In `diagnose_dose_disagreement()`, select `mixture` directly on large `fixed_high` disagreement instead of blending via `mix / (1 - fixed + mix)`, which amplified fixed-estimator overestimation as `fixed -> 1` on few-type and tissue libraries (e.g. PBMC, kidney).
+- Lowered `LEVEL_MIN_REFERENCES` in `cross_type_level_check()` from `4` (requiring $\ge 5$ types) to `2` (requiring $\ge 3$ types with $\ge 60$ cells) so 3-lineage libraries such as coarse-clustered PBMC (T/NK, B, myeloid) are covered by the cross-type level guardrail.
+
 ## [0.6.4] - 2026-12-25
 
 ### Changed

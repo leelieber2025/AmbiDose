@@ -1047,22 +1047,13 @@ def diagnose_dose_disagreement(
     adata.obs["ambidose_dose_rho_gap"] = rho_gap
     adata.obs["ambidose_dose_disagreement"] = large
     adata.obs["ambidose_dose_diagnosis"] = direction
-    # Fixed above mixture: the fixed estimate is inflated by native counts in
-    # the unexpressed set and the mixture estimate is deflated by absorbing
-    # shared ambient into the native profile. Take ρ = w·ρ_fixed + (1-w)·ρ_mix
-    # with w = ρ (self-consistent), i.e. ρ_mix / (1 - ρ_fixed + ρ_mix). The
-    # result lies between the two estimates and equals both when they agree.
-    # Mixture above fixed keeps the mixture estimate.
-    blend_rho = mixture_rho / np.maximum(1.0 - fixed_rho + mixture_rho, eps)
-    blend = np.minimum(blend_rho * n, n)
-    use_blend = large & (fixed_rho > mixture_rho)
+    # On large disagreement, keep the mixture estimate in both directions.
+    # When fixed > mixture, fixed is typically inflated by lowly-expressed
+    # native genes falling below the rho=1 ceiling; blending toward fixed
+    # via mix/(1 - fixed + mix) amplifies that inflation as fixed -> 1.
     selected = np.where(large, mixture, fixed)
-    selected = np.where(use_blend, blend, selected)
-    # Trust and gene-evidence follow this rule. Disagreement is broader:
-    # fixed_high cells are blended, and only mixture_high keeps the mixture dose.
     rule = np.full(adata.n_obs, "fixed", dtype=object)
     rule[large] = "mixture"
-    rule[use_blend] = "blend"
     adata.obs["ambidose_dose_rule"] = rule
     adata.obs["ambidose_dose_selected"] = selected
     n_eligible = int(eligible.sum())
@@ -1075,7 +1066,7 @@ def diagnose_dose_disagreement(
         "median_abs_rho_gap": float(np.median(rho_gap[eligible])) if n_eligible else 0.0,
         "n_fixed_high": int(np.sum(direction == "fixed_high")),
         "n_mixture_high": int(np.sum(direction == "mixture_high")),
-        "n_blended": int(use_blend.sum()),
+        "n_blended": 0,
         "n_disagreement_unconverged_kept_fixed": n_unconverged_blocked,
         "fold_cut_log2": float(fold_cut),
         "rho_gap_cut": float(gap_cut),

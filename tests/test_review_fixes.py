@@ -559,7 +559,20 @@ def test_level_risk_guardrail_clamps_when_fixed_and_mixture_contradict(monkeypat
         ad.obs["ambidose_d"] = rho * n
         return ad.obs["ambidose_d"].to_numpy()
 
+    orig_mix = dose_mod.estimate_dose_mixture
+
+    def inflated_mixture_dose(ad, *args, **kwargs):
+        orig_mix(ad, *args, **kwargs)
+        is_c = ad.obs["ambidose_droplet"].astype(str).to_numpy() == "cell"
+        n = ad.obs["n_umi"].to_numpy(dtype=np.float64)
+        rho = np.zeros(ad.n_obs, dtype=np.float64)
+        rho[is_c] = 0.40
+        ad.obs["ambidose_rho_mixture"] = rho
+        ad.obs["ambidose_dose_mixture"] = rho * n
+        return ad.obs["ambidose_dose_mixture"].to_numpy()
+
     monkeypatch.setattr(dose_mod, "estimate_dose", inflated_fixed_dose)
+    monkeypatch.setattr(dose_mod, "estimate_dose_mixture", inflated_mixture_dose)
 
     ad_off = adata_base.copy()
     amdose.denoise(
@@ -732,7 +745,7 @@ def test_adt_before_gex_remaps_native_indices_and_summarize_excludes_adt():
         s_mixed["total_removed_fraction"], s_pure["total_removed_fraction"], atol=1e-6
     )
     # Check version and full params recorded in uns
-    assert mixed.uns["ambidose"]["version"] == amdose.__version__ == "0.6.4"
+    assert mixed.uns["ambidose"]["version"] == amdose.__version__ == "0.6.5"
     params = mixed.uns["ambidose"]["params"]
     assert params["gex_only"] is True
     assert params["clamp_level_risk"] is True
