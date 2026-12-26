@@ -430,10 +430,10 @@ def subtract(
                         rho_t=rho_t,
                     )
                     # Strong other-type exclusive marker rescue: if another type
-                    # expresses gene g at >=15x this type's normalized profile and
+                    # expresses gene g at >=8x this type's normalized profile while
                     # mean_t is compatible with <=2.5*rho_t*n_bar*chi, keep it in
-                    # is_u even if rho_t was underestimated (e.g. K=2 barnyard) or
-                    # empty-droplet chi underestimated that gene.
+                    # is_u even at high contamination or when rho_t was
+                    # underestimated (e.g. K=2 barnyard).
                     if t in type_profs_s and len(type_profs_s) >= 2:
                         other_max_p = np.max(
                             [type_profs_s[u] for u in type_profs_s if u != t], axis=0
@@ -442,14 +442,16 @@ def subtract(
                         strong_other = (
                             (~exclude)
                             & (chi >= min_chi)
-                            & (other_max_p >= 15.0 * np.maximum(type_profs_s[t], 1e-12))
+                            & (other_max_p >= 8.0 * np.maximum(type_profs_s[t], 1e-12))
                             & (
                                 mean_t
                                 <= exp_amb + 2.0 * np.sqrt(np.maximum(exp_amb, 0.0) / idx.size)
                             )
                         )
                         is_u = is_u | strong_other
-                    is_u = _revoke_u_with_expressing_subset(x, idx, n, chi, is_u, rho_t=rho_t)
+                    is_u = _revoke_u_with_expressing_subset(
+                        x, idx, n, chi, is_u, rho_t=rho_t, d_idx=d_v[idx]
+                    )
                     is_u = _revoke_u_if_rt_winner(is_u, t, type_means, n_bar_s, chi)
                     other_u = np.zeros(adata.n_vars, dtype=bool)
                     for t2, mask_t2 in dominant_masks.items():

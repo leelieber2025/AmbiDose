@@ -19,7 +19,7 @@ SOUP_ONLY_CHI_MASS = 1.0
 # Gate ceiling/collision protection on a cross-type r_t comparison.
 CEILING_CROSS_TYPE_GATE = True
 # Default conservative native-gene protection strength on non-U expected-share subtraction.
-NATIVE_PROTECTION_DEFAULT = 0.35
+NATIVE_PROTECTION_DEFAULT = 0.05
 
 
 def _high_chi_u_mask(
@@ -40,15 +40,16 @@ def _revoke_u_with_expressing_subset(
     *,
     min_cells: int = MIN_TYPE_CELLS,
     rho_t: float | None = None,
+    d_idx: np.ndarray | None = None,
 ) -> np.ndarray:
     """Drop high-χ U when a subset of the type exceeds the ambient ceiling.
 
     Type-mean U gates miss a native minority merged into a larger type:
     the mean is diluted below n̄χ, soupOnly then wipes the minority.
-    When ``rho_t`` is given, compare against the type-ρ Poisson upper bound
-    ``min(n̄χ, λ + 3√max(λ, 0.25) + 1.5)`` where ``λ = ρ_t · n̄χ`` so
-    mid-low expressed subpopulation markers are also protected without
-    triggering on pure-ambient Poisson tails.
+    When per-cell ``d_idx`` is provided, compare each cell's count against
+    its own ambient expectation ``λ_cg = d_c χ_g`` (Poisson upper bound
+    ``min(n̄χ_g, λ_cg + 3√max(λ_cg, 0.25) + 1.5)``) so high-dose cells
+    carrying real ambient do not falsely revoke foreign markers from U.
     """
     is_u = np.asarray(is_u, dtype=bool).copy()
     idx = np.asarray(idx, dtype=np.int64)
@@ -60,18 +61,37 @@ def _revoke_u_with_expressing_subset(
     n_bar = float(n.mean())
     chi_g = np.asarray(chi, dtype=np.float64)[genes]
     ceil_rho1 = n_bar * chi_g
-    if rho_t is not None and np.isfinite(rho_t) and rho_t >= 0.0:
-        lam = float(rho_t) * ceil_rho1
-        thresh = np.minimum(ceil_rho1, lam + 3.0 * np.sqrt(np.maximum(lam, 0.25)) + 1.0)
+    if d_idx is not None:
+        dk = np.clip(np.asarray(d_idx, dtype=np.float64), 0.0, None)
+        if sparse.issparse(block):
+            b = block.tocsr()
+            row_ids = np.repeat(np.arange(idx.size, dtype=np.int64), np.diff(b.indptr))
+            lam = dk[row_ids] * chi_g[b.indices]
+            thresh = np.minimum(
+                ceil_rho1[b.indices], lam + 3.0 * np.sqrt(np.maximum(lam, 0.25)) + 1.5
+            )
+            hot = b.data > thresh
+            n_hot = np.bincount(b.indices[hot], minlength=genes.size)
+        else:
+            y = np.asarray(block, dtype=np.float64)
+            lam = dk[:, None] * chi_g[None, :]
+            thresh = np.minimum(
+                ceil_rho1[None, :], lam + 3.0 * np.sqrt(np.maximum(lam, 0.25)) + 1.5
+            )
+            n_hot = np.count_nonzero(y > thresh, axis=0)
     else:
-        thresh = ceil_rho1
-    if sparse.issparse(block):
-        b = block.tocsr()
-        hot = b.data > thresh[b.indices]
-        n_hot = np.bincount(b.indices[hot], minlength=genes.size)
-    else:
-        y = np.asarray(block, dtype=np.float64)
-        n_hot = np.count_nonzero(y > thresh[None, :], axis=0)
+        if rho_t is not None and np.isfinite(rho_t) and rho_t >= 0.0:
+            lam = float(rho_t) * ceil_rho1
+            thresh = np.minimum(ceil_rho1, lam + 3.0 * np.sqrt(np.maximum(lam, 0.25)) + 1.5)
+        else:
+            thresh = ceil_rho1
+        if sparse.issparse(block):
+            b = block.tocsr()
+            hot = b.data > thresh[b.indices]
+            n_hot = np.bincount(b.indices[hot], minlength=genes.size)
+        else:
+            y = np.asarray(block, dtype=np.float64)
+            n_hot = np.count_nonzero(y > thresh[None, :], axis=0)
     is_u[genes[n_hot >= int(min_cells)]] = False
     return is_u
 
@@ -782,8 +802,6 @@ def _expected_share_nonu_subtract(
                 continue
             lim_g = D_eff * chi[g]
             tgt = min(tot_take, float(lim_g))
-            if tgt >= lim_g - 1e-12:
-                tgt = float(np.floor(lim_g + 1e-9))
             if tgt < 0.5:
                 continue
             col_take = _alloc_integer_budget_validated(

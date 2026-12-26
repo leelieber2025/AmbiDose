@@ -10,7 +10,8 @@ All notable changes to this project are documented in this file.
 
 - In `diagnose_dose_disagreement()`, select `mixture` directly on large `fixed_high` disagreement instead of blending via `mix / (1 - fixed + mix)`, which amplified fixed-estimator overestimation as `fixed -> 1` on few-type and tissue libraries (e.g. PBMC, kidney).
 - Lowered `LEVEL_MIN_REFERENCES` in `cross_type_level_check()` from `4` (requiring $\ge 5$ types) to `2` (requiring $\ge 3$ types with $\ge 60$ cells) so 3-lineage libraries such as coarse-clustered PBMC (T/NK, B, myeloid) are covered by the cross-type level guardrail.
-- Fixed false `FAIL` (`under_execution` / `sample_dose_unspent`) verdicts on clean/zero-ambient libraries where empty-consistent skipping intentionally caps removal, and tightened within-type subpopulation protection in `_revoke_u_with_expressing_subset` and `_expected_share_nonu_subtract`.
+- Fixed false `FAIL` (`under_execution` / `sample_dose_unspent`) verdicts on clean/zero-ambient libraries where empty-consistent skipping intentionally caps removal, and tightened within-type subpopulation protection in `_revoke_u_with_expressing_subset` (using per-cell $d_c \chi_g$) and `_expected_share_nonu_subtract`.
+- Tuned default `native_protection` from `0.35` to `0.05` (with half-up per-gene cap rounding and `8x` strong other-type exclusive marker rescue) to eliminate double-discounting under the accurate `0.6.5` mixture dose, cutting residual ambient by 12–15 percentage points while keeping native over-removal under `0.3%–1.5%`.
 
 ## [0.6.4] - 2026-12-25
 

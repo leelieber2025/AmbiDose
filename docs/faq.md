@@ -29,7 +29,7 @@ Not to estimate $\chi$: filtered matrices normally discard the empty-droplet poo
 
 ## What happens on a very clean library?
 
-If a type's unexpressed-unowned UMIs are compatible with empty droplets, or estimated soup per cell is no larger than the empty-droplet mean, extra-clear is skipped and non-U expected-share subtraction is capped at that empty U-gene soup (low removal, not none). `uns["ambidose"]["n_empty_consistent_skip_cells"]` counts those cells. `n_low_soup_full_chi_cells` counts cells where `native_protection` was relaxed to `0` because soup per cell was within 3× the stored empty-cloud knee. Field list: {doc}`user_guide/uns`. Deep 10x libraries whose soup per cell is well above that knee use the default conservative `native_protection=0.35` with a strict per-(type, gene) $D_t\chi_g$ cap.
+If a type's unexpressed-unowned UMIs are compatible with empty droplets, or estimated soup per cell is no larger than the empty-droplet mean, extra-clear is skipped and non-U expected-share subtraction is capped at that empty U-gene soup (low removal, not none). `uns["ambidose"]["n_empty_consistent_skip_cells"]` counts those cells. `n_low_soup_full_chi_cells` counts cells where `native_protection` was relaxed to `0` because soup per cell was within 3× the stored empty-cloud knee. Field list: {doc}`user_guide/uns`. Deep 10x libraries whose soup per cell is well above that knee use the default `native_protection=0.05` with a per-(type, gene) $D_t\chi_g$ cap.
 
 ## Which matrix should I use?
 
