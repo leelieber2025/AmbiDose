@@ -430,28 +430,29 @@ def subtract(
                         rho_t=rho_t,
                     )
                     # Strong other-type exclusive marker rescue: if another type
-                    # expresses gene g at >=8x this type's normalized profile while
-                    # mean_t is compatible with <=2.5*rho_t*n_bar*chi, keep it in
-                    # is_u even at high contamination or when rho_t was
-                    # underestimated (e.g. K=2 barnyard).
-                    if t in type_profs_s and len(type_profs_s) >= 2:
+                    # expresses gene g at >=15x this type's normalized profile
+                    # while this type sits below the rho=1 ambient ceiling
+                    # (r_t <= 0.85), keep it in is_u even when empty-droplet chi
+                    # underestimates in-cell soup or doublets inflate mean_t
+                    # above rho_t*n_bar*chi.
+                    if t in type_profs_s and len(type_profs_s) >= 2 and n_bar_t > 0.0:
                         other_max_p = np.max(
                             [type_profs_s[u] for u in type_profs_s if u != t], axis=0
                         )
-                        exp_amb = min(2.5 * max(rho_t, 0.0), 1.0) * n_bar_t * chi
+                        exp_ceil = n_bar_t * chi
+                        rt_ceil = np.divide(
+                            mean_t, exp_ceil, out=np.zeros_like(mean_t), where=exp_ceil > 0.0
+                        )
                         strong_other = (
                             (~exclude)
+                            & (~native_everywhere)
                             & (chi >= min_chi)
-                            & (other_max_p >= 8.0 * np.maximum(type_profs_s[t], 1e-12))
-                            & (
-                                mean_t
-                                <= exp_amb + 2.0 * np.sqrt(np.maximum(exp_amb, 0.0) / idx.size)
-                            )
+                            & (other_max_p >= 15.0 * np.maximum(type_profs_s[t], 1e-12))
+                            & (rt_ceil <= 0.85)
+                            & ~((mean_t > 0.005 * n_bar_t) & (rt_ceil > 0.5))
                         )
                         is_u = is_u | strong_other
-                    is_u = _revoke_u_with_expressing_subset(
-                        x, idx, n, chi, is_u, rho_t=rho_t, d_idx=d_v[idx]
-                    )
+                    is_u = _revoke_u_with_expressing_subset(x, idx, n, chi, is_u, d_idx=d_v[idx])
                     is_u = _revoke_u_if_rt_winner(is_u, t, type_means, n_bar_s, chi)
                     other_u = np.zeros(adata.n_vars, dtype=bool)
                     for t2, mask_t2 in dominant_masks.items():

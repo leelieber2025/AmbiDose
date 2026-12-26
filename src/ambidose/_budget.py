@@ -39,17 +39,18 @@ def _revoke_u_with_expressing_subset(
     is_u: np.ndarray,
     *,
     min_cells: int = MIN_TYPE_CELLS,
-    rho_t: float | None = None,
     d_idx: np.ndarray | None = None,
 ) -> np.ndarray:
-    """Drop high-χ U when a subset of the type exceeds the ambient ceiling.
+    """Drop high-χ U when a subset of the type exceeds the type χ ceiling.
 
     Type-mean U gates miss a native minority merged into a larger type:
     the mean is diluted below n̄χ, soupOnly then wipes the minority.
-    When per-cell ``d_idx`` is provided, compare each cell's count against
-    its own ambient expectation ``λ_cg = d_c χ_g`` (Poisson upper bound
-    ``min(n̄χ_g, λ_cg + 3√max(λ_cg, 0.25) + 1.5)``) so high-dose cells
-    carrying real ambient do not falsely revoke foreign markers from U.
+    Compare to max(n̄χ, 2.0) (requiring >=3 UMIs per cell so single/double-UMI
+    ambient counts on low-χ genes never trigger revocation). When per-cell
+    ``d_idx`` is provided, exclude high-dose outlier cells (e.g. doublets
+    with ρ_c > max(3·ρ_t, ρ_t + 0.10)) and require at least max(min_cells,
+    1% of evaluated cells) hot cells so trace doublets in large clusters do
+    not revoke true foreign markers from U.
     """
     is_u = np.asarray(is_u, dtype=bool).copy()
     idx = np.asarray(idx, dtype=np.int64)
@@ -57,42 +58,26 @@ def _revoke_u_with_expressing_subset(
     if genes.size == 0 or idx.size < min_cells:
         return is_u
     n = np.clip(np.asarray(library, dtype=np.float64)[idx], 1e-12, None)
-    block = x[idx][:, genes]
-    n_bar = float(n.mean())
-    chi_g = np.asarray(chi, dtype=np.float64)[genes]
-    ceil_rho1 = n_bar * chi_g
-    if d_idx is not None:
-        dk = np.clip(np.asarray(d_idx, dtype=np.float64), 0.0, None)
-        if sparse.issparse(block):
-            b = block.tocsr()
-            row_ids = np.repeat(np.arange(idx.size, dtype=np.int64), np.diff(b.indptr))
-            lam = dk[row_ids] * chi_g[b.indices]
-            thresh = np.minimum(
-                ceil_rho1[b.indices], lam + 3.0 * np.sqrt(np.maximum(lam, 0.25)) + 1.5
-            )
-            hot = b.data > thresh
-            n_hot = np.bincount(b.indices[hot], minlength=genes.size)
-        else:
-            y = np.asarray(block, dtype=np.float64)
-            lam = dk[:, None] * chi_g[None, :]
-            thresh = np.minimum(
-                ceil_rho1[None, :], lam + 3.0 * np.sqrt(np.maximum(lam, 0.25)) + 1.5
-            )
-            n_hot = np.count_nonzero(y > thresh, axis=0)
+    eval_idx = idx
+    eval_n = n
+    if d_idx is not None and idx.size >= min_cells:
+        rho_c = np.clip(np.asarray(d_idx, dtype=np.float64), 0.0, None) / n
+        rho_t = float(np.median(rho_c))
+        keep = rho_c <= max(3.0 * rho_t, rho_t + 0.10)
+        if int(keep.sum()) >= int(min_cells):
+            eval_idx = idx[keep]
+            eval_n = n[keep]
+    block = x[eval_idx][:, genes]
+    thresh = np.maximum(float(eval_n.mean()) * np.asarray(chi, dtype=np.float64)[genes], 2.0)
+    if sparse.issparse(block):
+        b = block.tocsr()
+        hot = b.data > thresh[b.indices]
+        n_hot = np.bincount(b.indices[hot], minlength=genes.size)
     else:
-        if rho_t is not None and np.isfinite(rho_t) and rho_t >= 0.0:
-            lam = float(rho_t) * ceil_rho1
-            thresh = np.minimum(ceil_rho1, lam + 3.0 * np.sqrt(np.maximum(lam, 0.25)) + 1.5)
-        else:
-            thresh = ceil_rho1
-        if sparse.issparse(block):
-            b = block.tocsr()
-            hot = b.data > thresh[b.indices]
-            n_hot = np.bincount(b.indices[hot], minlength=genes.size)
-        else:
-            y = np.asarray(block, dtype=np.float64)
-            n_hot = np.count_nonzero(y > thresh[None, :], axis=0)
-    is_u[genes[n_hot >= int(min_cells)]] = False
+        y = np.asarray(block, dtype=np.float64)
+        n_hot = np.count_nonzero(y > thresh[None, :], axis=0)
+    min_hot = max(int(min_cells), int(0.01 * eval_idx.size))
+    is_u[genes[n_hot >= min_hot]] = False
     return is_u
 
 
